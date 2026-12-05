@@ -24,14 +24,18 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 MLOPS = REPO / "MLOps"
-from train_catalog import CONFIGS_DIR as CONFIGS  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
 from _gui_common import (set_text, mark_launch, make_poller, launch, launch_resume,  # noqa: E402
                          launch_continuetrain, list_checkpoints, load_run_summary,
                          load_km_state, sync_cells,
-                         system_from_config_text, set_system_in_config_text)
+                         system_from_config_text, set_system_in_config_text,
+                         build_prompt_picker, scrolled_text,
+                         SHARED_SPLIT_LABEL, shared_split_from_config_text,
+                         set_shared_split_in_config_text,
+                         TuneControls, tune_from_config_text, set_tune_in_config_text)
 # 方法/設定檔/預設的查詢與 run.py 共用同一份（MLOps/train_catalog.py；_gui_common 已把 MLOps 放上 sys.path）
+from train_catalog import CONFIGS_DIR as CONFIGS  # noqa: E402
 from train_catalog import (available_methods as _all_methods, get_default_config,  # noqa: E402
                            get_data_default, list_configs, needs_data, set_default_config)
 from model_registry import iter_run_summaries  # noqa: E402
@@ -123,8 +127,13 @@ def build_generic_panel(parent, root, method: str):
     if is_prune:
         ttk.Label(frm, text="system prompt（留空＝模型原廠身分；__none__＝不帶 system；"
                   "發射時寫進設定檔的 system_file）").pack(anchor="w", pady=(6, 0))
-        system_box = tk.Text(frm, height=2, wrap="word")
-        system_box.pack(fill="x", pady=(2, 4))
+        sys_frame, system_box = scrolled_text(frm, height=6)
+        build_prompt_picker(frm, root, system_box).pack(fill="x", pady=(2, 0))
+        sys_frame.pack(fill="x", pady=(2, 4))
+        shared_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm, text=SHARED_SPLIT_LABEL, variable=shared_var).pack(anchor="w", pady=(0, 4))
+        tune_ctl = TuneControls(frm)
+        tune_ctl.frame.pack(fill="x", pady=(0, 4))
 
     def load_cfg(*_):
         stem = cfg_var.get().strip()
@@ -135,6 +144,8 @@ def build_generic_panel(parent, root, method: str):
         editor.edit_modified(False)
         if system_box is not None:
             system_box.delete("1.0", "end"); system_box.insert("1.0", system_from_config_text(text))
+            shared_var.set(shared_split_from_config_text(text))
+            tune_ctl.load(tune_from_config_text(text))
 
     cfg_box.bind("<<ComboboxSelected>>", load_cfg)
 
@@ -145,6 +156,11 @@ def build_generic_panel(parent, root, method: str):
         text = editor.get("1.0", "end").rstrip() + "\n"
         if system_box is not None:
             text = set_system_in_config_text(text, method, stem, system_box.get("1.0", "end"))
+            text = set_shared_split_in_config_text(text, shared_var.get())
+            try:
+                text = set_tune_in_config_text(text, **tune_ctl.values())
+            except ValueError as e:
+                messagebox.showwarning("調參設定不完整", str(e)); return False
         (CONFIGS / method).mkdir(parents=True, exist_ok=True)
         (CONFIGS / method / f"{stem}.txt").write_text(text, encoding="utf-8")
         cfg_box.configure(values=list_configs(method))
@@ -294,7 +310,7 @@ def main(initial: str = DEFAULT_METHOD):
 
     root = tk.Tk()
     root.title("MLOps 訓練介面")
-    root.geometry("900x820")
+    root.geometry("900x900")
 
     top = ttk.Frame(root, padding=(10, 8, 10, 0)); top.pack(fill="x")
     ttk.Label(top, text="訓練方式", font=("", 11, "bold")).pack(side="left")

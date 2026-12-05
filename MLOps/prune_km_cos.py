@@ -54,7 +54,7 @@ from prune_utils import apply_reverse_mask, apply_prune_mask, apply_shift_mask, 
 from prune_vector import build_ranking_shift, shift_values, run_descent, pick_best  # noqa: E402  ★與 vector 共用
 from prune_search import (  # noqa: E402  ★共用引擎
     POSITIVE, NEGATIVE, select_tables, run_sweep, ThresholdCriterion, CellRunner,
-    free_cuda, load_source, split_by_pair, stratified_order, is_collapsed,
+    free_cuda, load_source, split_from_cfg, stratified_order, is_collapsed,
 )
 
 
@@ -368,8 +368,7 @@ class KmCosRunner(CellRunner):
         seeds_path = self.resolve(self.cfg["seeds"])
         records = [{**r, "pair_id": r.get("pair_id", r["id"])} for r in load_seeds([seeds_path], ())]
         self.records = {r["id"]: r for r in records}
-        splits = split_by_pair(records, seed,
-                               float(self.cfg["rank_ratio"]), float(self.cfg["tune_ratio"]))
+        splits = split_from_cfg(records, self.cfg)
         self.state["prompts"]["tune"] = [r["id"] for r in stratified_order(splits["tune"], seed)]
         self._save_state()
         tune = [self.records[i] for i in self.state["prompts"]["tune"]]

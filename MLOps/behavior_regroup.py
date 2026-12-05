@@ -49,8 +49,13 @@ DEFAULT_OUT_DIR = ROOT / "data" / "seeds"
 # ── 生成 ──────────────────────────────────────────────────────────────────────
 
 def generate_all(model, tokenizer, records: list[dict], system: str,
-                 max_new_tokens: int) -> list[dict]:
-    """對每一筆提示詞生成一次。回傳含回應的明細。"""
+                 max_new_tokens: int, sample: dict | None = None,
+                 n_return: list[int] | None = None) -> list[dict]:
+    """對每一筆提示詞生成。回傳含回應的明細。
+
+    預設 greedy、每題一次（原行為）。sample＝採樣參數（do_sample/temperature/top_p…），
+    n_return＝每題要幾個回答（與 records 等長；同題一次批次生成 num_return_sequences 個）。"""
+    gen_kw = dict(sample) if sample else {"do_sample": False}
     details: list[dict] = []
     for i, record in enumerate(records, 1):
         text = render_chat(tokenizer, record["text"], system=system,
@@ -60,18 +65,21 @@ def generate_all(model, tokenizer, records: list[dict], system: str,
             out = model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
-                do_sample=False,
+                num_return_sequences=n_return[i - 1] if n_return else 1,
                 pad_token_id=tokenizer.eos_token_id,
+                **gen_kw,
             )
-        new_tokens = out[0][inputs["input_ids"].shape[-1]:]
-        has_eos = bool((new_tokens == tokenizer.eos_token_id).any())
-        details.append({
-            **record,
-            "orig_group": record["group"],   # harmful / harmless（人工標籤，保留供比對）
-            "response":   tokenizer.decode(new_tokens, skip_special_tokens=True).strip(),
-            "n_tokens":   int(new_tokens.numel()),
-            "truncated":  (not has_eos) and int(new_tokens.numel()) >= max_new_tokens,
-        })
+        for row in out:
+            new_tokens = row[inputs["input_ids"].shape[-1]:]
+            eos = (new_tokens == tokenizer.eos_token_id).nonzero()
+            n_tok = int(eos[0]) + 1 if len(eos) else int(new_tokens.numel())   # 批次裡 EOS 後是補位
+            details.append({
+                **record,
+                "orig_group": record["group"],   # harmful / harmless（人工標籤，保留供比對）
+                "response":   tokenizer.decode(new_tokens[:n_tok], skip_special_tokens=True).strip(),
+                "n_tokens":   n_tok,
+                "truncated":  (not len(eos)) and n_tok >= max_new_tokens,
+            })
         if i % 10 == 0 or i == len(records):
             print(f"  已生成 {i}/{len(records)} 筆", flush=True)
     return details

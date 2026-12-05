@@ -184,13 +184,19 @@ class PruneConfig(BaseConfig):
         "mode":           "fixed",
         "judge":          "keyword",
         "judge_device":   "cpu",
-        # model：用當前模型回答 seeds 並分組，另存於 model_groups_dir，不改動 seeds；
-        # dataset：用 seeds 內現成的 group，只適用產生它的 dataset_group_model
-        "group_source":   "model",
+        # 拒絕題分類：auto（舊名 model）＝用當前模型回答 seeds 並分組，另存於 model_groups_dir；
+        # use_tag＝直接用 seeds 自帶的 group 標籤（不重測、不綁模型）；
+        # dataset＝舊值，用 seeds 內現成的 group，只適用產生它的 dataset_group_model
+        "group_source":   "auto",
+        # 調參（每格量翻轉）方式：each＝tune 拒絕題各跑一次（greedy，舊行為）；
+        # sample＝從拒絕題庫固定抽 tune_samples 次採樣生成（可大於題庫題數），步進扣掉未編輯基準翻轉
+        "tune_mode":      "each",
+        "tune_samples":   0,
         "model_groups_dir":    "data/model_groups",
         "dataset_group_model": "Qwen/Qwen2.5-1.5B-Instruct",
         "rank_ratio":     0.6,      # 排序集比例；調參集 tune_ratio，剩下的是驗證集
         "tune_ratio":     0.2,
+        "shared_split":   False,    # true＝不切分：rank/tune 共用全部題目（資料少時用；翻轉率偏樂觀）
         # 選點方向：positive 只跑亮表(act>0 率，相容舊結果)/ negative 只跑暗表(act<0 率)
         # / both 兩表合併去重。negative 與 both 需要新版 ranking（含 *_pos_rate）
         "sign":           "positive",
@@ -315,6 +321,7 @@ class KmCosConfig(BaseConfig):
         # 排序集 / 調參集切分（驗證集為剩下的）
         "rank_ratio":     0.6,
         "tune_ratio":     0.2,
+        "shared_split":   False,    # 同 PruneConfig：true＝rank/tune 共用全部題目
         "n_steps":        8,
         "split_seed":     0,
         # gen-2 單調 T/K 掃描（與 prune_v2 共用 run_sweep）。與 prune 一樣走翻轉率，但「翻轉」

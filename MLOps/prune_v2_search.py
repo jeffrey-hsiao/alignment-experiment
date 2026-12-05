@@ -54,10 +54,11 @@ class PruneV2Runner(KmSearchRunner):
 
         self._prepare()
         # gen-2 單調 T/K 掃描：委派給共用的 run_sweep（同一份實作也給 km_cos 用）。
-        # 跳格判準＝拒絕翻轉率 flip_rate = flips/n（比例，門檻 flip_low）。
+        # 跳格判準＝淨翻轉率 = (翻轉 − 未編輯基準翻轉)/n（門檻 flip_low）；tune_mode=each 基準恆 0，
+        # 與舊的 flips/n 完全相同。
         total = int(self.ranking["score"].numel())
         run_sweep(self._evaluate, total, self.cfg, self.state, self._save_state,
-                  criterion=ThresholdCriterion("flips", float(self.cfg["flip_low"]), as_rate=True),
+                  criterion=ThresholdCriterion("flips_net", float(self.cfg["flip_low"]), as_rate=True),
                   label="prune_v2")
 
         top = self._top_cells()

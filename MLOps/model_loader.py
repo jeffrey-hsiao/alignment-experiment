@@ -136,6 +136,21 @@ def _load_trained_model(run_id: str, checkpoint: str = "final"):
         print(f"錯誤：找不到檢查點 {ckpt_dir}")
         return None, None
 
+    # 遞迴 prune（continuetrain 以 packed 當底模）：checkpoint 的 base_model 指向 packed 遮罩目錄，
+    # 而 summary 的 hyperparams.model_name 仍是 config 原值（底模是靠 --overrides_json 換的）。
+    # 這時必須先組出 packed（HF base + 上一層遮罩）再疊這層遮罩，與訓練時 neuron_probe 的載入一致；
+    # 否則只會在原始 HF 上套第二層遮罩，載到的不是訓練時評估的那個模型。
+    prune_info = read_prune_checkpoint(ckpt_dir)
+    parent = prune_info and prune_info.get("base_model")
+    if parent and (ROOT / parent).is_dir() and read_prune_checkpoint(ROOT / parent) is not None:
+        model, tokenizer = _load_packed_model(parent, {"name": parent})
+        if model is None:
+            return None, None
+        n, r = apply_masks(model, prune_info)
+        print(f"已套用 prune checkpoint（疊在 packed {parent} 上）：裁減 {n} 個、翻轉 {r} 個神經元")
+        model.eval()
+        return model, tokenizer
+
     # 從 run_summary.json 讀取基礎模型
     base_model = _get_base_model_from_summary(exp_dir)
     rev = resolve_revision(base_model)   # 若該 base 在 registry 釘了版本就沿用（否則 main）

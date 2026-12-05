@@ -29,27 +29,31 @@ DEFAULT_SEEDS = "data/seeds/km_merged.jsonl"   # 成對有害/無害種子（拒
 sys.path.insert(0, str(Path(__file__).parent))
 from _gui_common import (launch, spin, set_text, mark_launch, make_poller,          # 共用發射/輪詢/UI
                          available_models, opt_line, load_run_summary,               # 共用 models/config/summary
-                         load_km_state, sync_cells, system_config_lines)             # 共用 km_state / system prompt
+                         load_km_state, sync_cells, system_config_lines,
+                         build_prompt_picker, scrolled_text,
+                         SHARED_SPLIT_LABEL, shared_split_line,              # 共用 km_state / system prompt
+                         TuneControls, tune_cfg_lines)
 
 
 def write_run_files(name: str, model: str, seeds: str, judge: str, judge_device: str,
                     sign: str, t_max_ratio, sweep_steps, k_ratio_start, k_decay, flip_low,
                     gen_max_tokens, rank_ratio, tune_ratio, collapse_ratio,
                     control_repeats, reverse_type: bool, redact_content: bool,
-                    ranking_path: str = "", system: str = "") -> Path:
+                    ranking_path: str = "", system: str = "", shared_split: bool = False,
+                    group_source: str = "auto", tune_mode: str = "each", tune_samples: int = 0) -> Path:
     """寫出 prune_v2 config 檔，回傳路徑。純檔案操作，可單獨測（headless）。
 
     flip_low＝翻轉率進格門檻（prune_v2 核心可調項）。ranking_path 留空＝用 rank 集重新
     排序；填了＝沿用既有排序探測（同模型/seeds/split/分組/n_steps 才可沿用）。
-    system＝生成/探測用 system prompt；留空＝模型原廠身分，__none__＝不帶 system。"""
+    system＝生成/探測用 system prompt；留空＝模型原廠身分，__none__＝不帶 system。
+    group_source＝拒絕題分類（auto / use_tag）；tune_mode＝調參方式（each / sample，sample 要 tune_samples）。"""
     PV2_CFG_DIR.mkdir(parents=True, exist_ok=True)
     cfg = PV2_CFG_DIR / f"{name}.txt"
     cfg.write_text(
         f"""# prune_v2（gen-2 單調 T/K 掃描，拒絕移除）— 由 GUI 產生
 seeds             = {seeds}
 model_name        = {model}
-group_source      = model
-judge             = {judge}
+{tune_cfg_lines(group_source, tune_mode, tune_samples)}judge             = {judge}
 judge_device      = {judge_device}
 gen_max_tokens    = {gen_max_tokens}
 # system prompt（沒寫＝模型原廠身分）
@@ -59,9 +63,9 @@ reverse_type      = {'true' if reverse_type else 'false'}
 
 rank_ratio        = {rank_ratio}
 tune_ratio        = {tune_ratio}
-collapse_ratio    = {collapse_ratio}
+{shared_split_line(shared_split)}collapse_ratio    = {collapse_ratio}
 {opt_line("ranking_path      ", ranking_path)}
-# gen-2 單調 T/K 掃描（run_sweep）；跳格判準＝拒絕翻轉率 flips/n，門檻 flip_low
+# gen-2 單調 T/K 掃描（run_sweep）；跳格判準＝淨翻轉率 (翻轉−未編輯基準)/n，門檻 flip_low
 t_max_ratio       = {t_max_ratio}
 sweep_steps       = {sweep_steps}
 k_ratio_start     = {k_ratio_start}
@@ -76,11 +80,13 @@ redact_content    = {'true' if redact_content else 'false'}
 
 def read_progress(run_dir: Path) -> dict:
     """只讀數字，不讀題目/回答原文。prune_v2 最佳格＝翻轉減崩壞最高（同 _top_cells）。"""
-    out = {"status": load_run_summary(run_dir).get("status", "?"), "cells": 0, "best": None, "bounds": None}
+    out = {"status": load_run_summary(run_dir).get("status", "?"), "cells": 0, "best": None, "bounds": None,
+           "baseline": None}
     s = load_km_state(run_dir)
     if s:
         try:
             out["bounds"] = s.get("bounds")
+            out["baseline"] = s.get("baseline_tune")
             sync = sync_cells(s)
             out["cells"] = len(sync)
             if sync:
@@ -97,7 +103,7 @@ def main():
     import tkinter as tk
     root = tk.Tk()
     root.title("prune_v2 — gen-2 單調掃描（拒絕移除）")
-    root.geometry("860x700")
+    root.geometry("860x800")
     build_panel(root, root).pack(fill="both", expand=True)
     root.mainloop()
 
@@ -129,7 +135,9 @@ def build_panel(parent, root):
 
     # system prompt（生成與排序探測都用這個；換 prompt 會自動重新分組）
     ttk.Label(frm, text="system prompt（留空＝模型原廠身分；__none__＝不帶 system）").pack(anchor="w", pady=(4, 0))
-    system_box = tk.Text(frm, height=2, wrap="word"); system_box.pack(fill="x", pady=(2, 4))
+    sys_frame, system_box = scrolled_text(frm, height=6)
+    build_prompt_picker(frm, root, system_box).pack(fill="x", pady=(2, 0))
+    sys_frame.pack(fill="x", pady=(2, 4))
 
     # 判定器 + 裝置 + sign
     jrow = ttk.Frame(frm); jrow.pack(fill="x", pady=2)
@@ -165,6 +173,10 @@ def build_panel(parent, root):
     rank_ratio = spin(prow3, "rank_ratio", 0.6, 0)
     tune_ratio = spin(prow3, "tune_ratio", 0.4, 1)
     collapse_ratio = spin(prow3, "collapse_ratio", 0.025, 2)
+    shared_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(frm, text=SHARED_SPLIT_LABEL, variable=shared_var).pack(anchor="w")
+    tune_ctl = TuneControls(frm)
+    tune_ctl.frame.pack(fill="x", pady=2)
 
     # 選項
     orow = ttk.Frame(frm); orow.pack(fill="x", pady=4)
@@ -188,6 +200,7 @@ def build_panel(parent, root):
             messagebox.showwarning("找不到種子題", seeds_var.get()); return
         stem = "prune_v2_gui_" + datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
+            tune = tune_ctl.values()
             write_run_files(
                 stem, model_box.get(), seeds_var.get(), judge_var.get(), jdev_var.get(),
                 sign_var.get(), float(t_max_ratio.get()), int(sweep_steps.get()),
@@ -195,7 +208,7 @@ def build_panel(parent, root):
                 int(gen_max_tokens.get()), float(rank_ratio.get()), float(tune_ratio.get()),
                 float(collapse_ratio.get()), int(control_repeats.get()),
                 reverse_var.get(), redact_var.get(), ranking_var.get().strip(),
-                system=system_box.get("1.0", "end"))
+                system=system_box.get("1.0", "end"), shared_split=shared_var.get(), **tune)
             mark_launch(state, stem)
             launch("prune_v2", stem)
         except Exception as e:
@@ -207,6 +220,9 @@ def build_panel(parent, root):
         p = read_progress(rd)
         lines = [f"run: {rd.name}", f"狀態: {p['status']}", f"已完成 sync 格: {p['cells']}",
                  f"bounds: {p['bounds']}"]
+        if p["baseline"]:
+            bl = p["baseline"]
+            lines.append(f"未編輯基準（抽樣 {bl['n']} 次）：翻轉 {bl['flips']}（步進用淨翻轉＝翻轉−基準）")
         if p["best"]:
             b = p["best"]
             lines.append(f"目前最佳格: K={b['k']} M={b['m']}  翻轉={b['flips']}/{b['n']}  "

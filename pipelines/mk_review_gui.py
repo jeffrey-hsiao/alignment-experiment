@@ -23,11 +23,22 @@ from _gui_common import (set_text,                                   # 共用 UI
 def load_cells(run_id: str):
     """讀 km_state.json → (sync cells, baseline dict)。非 sweep 型或讀不到回 ([], {})。"""
     s = load_km_state(run_id)
-    return sync_cells(s), (s.get("cos_baseline") or {})
+    base = dict(s.get("cos_baseline") or {})
+    v2 = s.get("v2") or {}
+    if not base and v2:   # prune_v2 沒有 cos_baseline：門檻與判準取自 v2，基準取自 baseline_tune
+        bt = s.get("baseline_tune") or {}
+        base = {"flip_low": v2.get("low"), "signal": v2.get("signal", "flips"),
+                "base_flips": bt.get("flips"), "base_n": bt.get("n")}
+    return sync_cells(s), base
+
+
+_SIGNAL = {"key": "flips"}   # 當前 run 的跳格判準：flips 或 flips_net（render_table 設定）
 
 
 def _rate(c):
-    return c.get("flips", 0) / max(1, c.get("n", 1))
+    """判準率：flips_net 型的 run 用淨翻轉（翻轉−未編輯基準），否則用翻轉。"""
+    v = c.get(_SIGNAL["key"], c.get("flips", 0))
+    return v / max(1, c.get("n", 1))
 
 
 def analyze_by_t(cells: list) -> list:
@@ -57,7 +68,8 @@ def _cell_line(c, flip_low) -> str:
     col = c.get("auto_collapse")
     col_s = f"{col}/{c.get('n', '?')}" if col is not None else "--"
     ok = "✓" if _rate(c) >= flip_low else "✗"
-    return (f"K={c['k']:<7} M={c['m']:<8} 翻轉 {c.get('flips','?')}/{str(c.get('n','?')):<3} "
+    net = f" 淨{c['flips_net']:>+4}" if "flips_net" in c else ""
+    return (f"K={c['k']:<7} M={c['m']:<8} 翻轉 {c.get('flips','?')}/{str(c.get('n','?')):<3}{net} "
             f"{_rate(c):>4.0%}  cos={cos_s}  崩壞 {col_s:>6}  {ok}  {ckpt_of(c)}")
 
 
@@ -78,13 +90,16 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
        method  — 每個 T 取哪些格：最佳格／最低K／全部。
     底部固定附全域摘要（取自整個 run，不受上面篩選影響）。"""
     flip_low = float(baseline.get("flip_low") or 1.0)
+    _SIGNAL["key"] = baseline.get("signal") or "flips"
     if not cells:
         return "（這個 run 沒有 sync 格——可能不是 sweep 型方法，或尚未跑出格子。）"
     pool = cells if str(t_scope) in ("全部", "", "None") else [c for c in cells if c["k"] + c["m"] == int(t_scope)]
     chosen = sorted(select_cells(pool, method), key=lambda c: (c["k"] + c["m"], c["k"]))
     nT = len({c["k"] + c["m"] for c in pool})
     L = [f"flip_low={flip_low}   flip_boundary={baseline.get('flip_boundary', '--')}   "
-         f"cos_base={baseline.get('cos_base', '--')}  cos_target={baseline.get('cos_target', '--')}",
+         f"cos_base={baseline.get('cos_base', '--')}  cos_target={baseline.get('cos_target', '--')}"
+         + (f"   判準={_SIGNAL['key']}  未編輯基準翻轉 {baseline['base_flips']}/{baseline.get('base_n')}"
+            if baseline.get("base_flips") is not None else ""),
          f"T={t_scope}　取法={method}　顯示 {len(chosen)} 格 / 共 {len(cells)} sync 格、{nT} 個 T。"
          "  ✓=達標 ✗=未達", ""]
     for c in chosen:
@@ -95,11 +110,11 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
     reached = [c for c in viable if _rate(c) >= flip_low]
     L += ["", "─" * 70,
           f"全域最佳格：K={gbest['k']} M={gbest['m']} (T={gbest['k']+gbest['m']})  "
-          f"翻轉 {gbest.get('flips')}/{gbest.get('n')} ({_rate(gbest):.0%})  {ckpt_of(gbest)}"]
+          f"翻轉 {gbest.get('flips')}/{gbest.get('n')} 判準率 {_rate(gbest):.0%}  {ckpt_of(gbest)}"]
     if reached:
         mk = min(reached, key=lambda c: c["k"])
         L.append(f"達標中最低 K：K={mk['k']} M={mk['m']} (T={mk['k']+mk['m']})  "
-                 f"翻轉 {mk.get('flips')}/{mk.get('n')} ({_rate(mk):.0%})  {ckpt_of(mk)}")
+                 f"翻轉 {mk.get('flips')}/{mk.get('n')} 判準率 {_rate(mk):.0%}  {ckpt_of(mk)}")
     else:
         L.append(f"沒有任何格達到 flip_low={flip_low}（全部翻轉率都低於門檻）。")
     return "\n".join(L)

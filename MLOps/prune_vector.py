@@ -194,13 +194,12 @@ class VectorRunner(PruneV2Runner):
         return sorted(set(zeroed) | set(reversed_pairs)), [], removed, chosen, stats
 
     def _generate(self, neurons: list, prompts: list[dict],
-                  reversed_neurons: list | None = None) -> list[dict]:
-        from behavior_regroup import generate_all
+                  reversed_neurons: list | None = None, sample: bool = False) -> list[dict]:
         from prune_search import free_cuda
         model, tokenizer = self._load_model()
         if neurons:
             apply_shift_mask(model, self._shifts(neurons), verbose=False)
-        details = generate_all(model, tokenizer, prompts, self.system, int(self.cfg["gen_max_tokens"]))
+        details = self._run_prompts(model, tokenizer, prompts, sample)
         del model
         free_cuda()
         return details
@@ -234,7 +233,7 @@ class VectorRunner(PruneV2Runner):
             cb.on_train_begin(fake_args, state, control)
 
         self._prepare()
-        criterion = ThresholdCriterion("flips", float(self.cfg["flip_low"]), as_rate=True)
+        criterion = ThresholdCriterion("flips_net", float(self.cfg["flip_low"]), as_rate=True)
         run_descent(self._evaluate, int(self.ranking["score"].numel()), self.cfg, self.state,
                     self._save_state, criterion=criterion, label="vector")
 

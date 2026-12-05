@@ -60,6 +60,10 @@ MLOps/models/packed/
 #   km_cos_gui_<ts>＝發射新 run；km_cos_cont_<ts>＝二次訓練（continuetrain）自動生成
 MLOps/train/configs/km_cos/*km_cos_gui_*
 MLOps/train/configs/km_cos/*km_cos_cont_*
+#   prune_v2_gui_<ts>＝prune_v2 面板發射新 run 自動生成
+MLOps/train/configs/prune_v2/*prune_v2_gui_*
+#   <method>_cont_<ts>＝run.py continuetrain 換封包底模時自動衍生（只改 model_name）
+MLOps/train/configs/*/*_cont_*
 
 # config 執行期的日期快照展開目錄（configs/<method>/<stem>/<YYYYMMDD>.txt）。
 # run.py 的 _snapshot_config 會在缺資料夾時自動 mkdir 重建，故整個資料夾不需版控。
@@ -67,6 +71,8 @@ MLOps/train/configs/*/*/
 # 例外：GUI 存的 system prompt 檔（configs/<method>/_system/<stem>.txt）被 config 的 system_file
 # 引用，必須跟 config 一起進版控，否則別台 clone 下來會找不到檔案
 !MLOps/train/configs/*/_system/
+# 但 GUI 發射用 scratch config（*_gui_<ts>）的 system 檔跟著它一起忽略（具名 config 的仍進版控）
+MLOps/train/configs/*/_system/*_gui_*
 
 # Claude Code 個人設定
 .claude/
@@ -74,3 +80,4 @@ MLOps/train/configs/*/*/
 # Discord 部署（run.py dc）：個人自用，整個不進版控——程式本體與 bot token 都不推
 MLOps/dc_bot.py
 MLOps/.dc_token
+MLOps/dc_token.txt

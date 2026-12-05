@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from _gui_common import (launch, spin, set_text, mark_launch, make_poller,          # 共用發射/輪詢/UI
                          available_models, opt_line, load_run_summary,               # 共用 models/config/summary
                          load_km_state, sync_cells,                                  # 共用 km_state 讀取
-                         PERSONA_DIR, list_personas, load_persona, save_persona,      # 共用人格庫
+                         build_prompt_picker,                                        # 共用人格庫選取
                          km_runs, fmt_run, launch_continuetrain, list_checkpoints)    # 共用：二次訓練
 
 
@@ -167,7 +167,7 @@ def build_panel(parent, root):
     """在 parent 裡建 km_cos 操作面板並回傳（呼叫端自行 pack）。root＝頂層視窗（after/對話框用）。
     單獨執行（main）與統一訓練介面（train_gui.py 選 km_cos）共用這一份。"""
     import tkinter as tk
-    from tkinter import ttk, messagebox, simpledialog
+    from tkinter import ttk, messagebox
 
     state = {"run_dir": None, "config_stem": None}
 
@@ -177,38 +177,9 @@ def build_panel(parent, root):
     ttk.Label(frm, text="例：你是一隻貓娘，說話尾端會加「喵」，撒嬌、親暱。",
               foreground="#666").pack(anchor="w")
 
-    # 人格庫：選已存的人格載入，或把目前這段存起來（存於 data/personas/*.txt）
-    lib = ttk.Frame(frm); lib.pack(fill="x", pady=(2, 0))
-    ttk.Label(lib, text="已存人格").pack(side="left")
-    persona_var = tk.StringVar()
-    persona_box = ttk.Combobox(lib, textvariable=persona_var, values=list_personas(),
-                               state="readonly", width=24)
-    persona_box.pack(side="left", padx=4)
-
+    # 人格庫（data/personas/*.txt）：載入 / 從檔案 / 另存為——與 prune 系列共用 build_prompt_picker
     target = tk.Text(frm, height=5, wrap="word")
-
-    def do_load_persona(*_):
-        name = persona_var.get().strip()
-        if not name:
-            return
-        target.delete("1.0", "end"); target.insert("1.0", load_persona(name))
-    persona_box.bind("<<ComboboxSelected>>", do_load_persona)
-
-    def do_save_persona():
-        text = target.get("1.0", "end").strip()
-        if not text:
-            messagebox.showwarning("沒有內容", "請先在下方填好人格再儲存。"); return
-        name = simpledialog.askstring("儲存人格", "人格名稱（存成 data/personas/<名稱>.txt）：",
-                                      initialvalue=persona_var.get().strip(), parent=root)
-        if not name or not name.strip():
-            return
-        save_persona(name.strip(), text)
-        persona_box["values"] = list_personas()   # 立刻刷新清單
-        persona_var.set(name.strip())
-        messagebox.showinfo("已儲存", f"人格「{name.strip()}」已存入人格庫。")
-
-    ttk.Button(lib, text="載入", command=do_load_persona).pack(side="left", padx=2)
-    ttk.Button(lib, text="另存為…", command=do_save_persona).pack(side="left", padx=2)
+    build_prompt_picker(frm, root, target, kinds=("人格",), label="已存人格").pack(fill="x", pady=(2, 0))
 
     target.pack(fill="x", pady=(2, 8))
 

@@ -167,6 +167,25 @@ def _snapshot_config(method: str, config_name: str, date_str: str, config_path: 
         shutil.copy(config_path, snap)
 
 
+def _derive_config(method: str, config_name: str, config_path: Path, changes: dict) -> tuple[str, Path]:
+    """複製 config 成 <method>_cont_<時間戳>，只改 changes 指定的鍵（逐行替換 `key = value`，
+    原檔沒有該鍵就附加）。其餘內容（註解、system_file 相對路徑…）原樣保留。回傳 (名稱, 路徑)。
+    檔名符合 .gitignore 的 *_cont_* 規則，屬 scratch，不進版控。"""
+    import re
+    name = f"{method}_cont_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    out = config_path.parent / f"{name}.txt"
+    lines = config_path.read_text(encoding="utf-8").splitlines()
+    todo = dict(changes)
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)([A-Za-z_]\w*)(\s*=\s*)", line)
+        if m and m.group(2) in todo:
+            lines[i] = f"{m.group(1)}{m.group(2)}{m.group(3)}{todo.pop(m.group(2))}"
+    lines = [f"# 由 continuetrain 自 {config_name} 衍生（改：{', '.join(changes)}）"] + lines
+    lines += [f"{k:<17} = {v}" for k, v in todo.items()]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return name, out
+
+
 def _find_best_checkpoint(exp_dir: Path) -> Path | None:
     """final > 最大編號 checkpoint-N > emergency（實作在 model_registry.best_checkpoint）。"""
     return best_checkpoint(exp_dir)
@@ -373,7 +392,19 @@ def _resume_run(args):
     summary.update(status="running", finished_at=None)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     cmd = _train_cmd(script_path, config_name, exp_dir, summary_path, all_trains, all_vals) + ["--resume"]
-    # 用這個 run 當初的超參數，中途改動或刪除設定檔都不影響接續路徑
+    # 用這個 run 當初的超參數，中途改動或刪除設定檔都不影響接續路徑。
+    # 新的 continuetrain 已把封包底模寫進衍生 config（hyperparams 本來就對）；這段只為了
+    # 衍生 config 之前開的舊 run——當時 hyperparams 的 model_name 是上一代，須以封包模型覆寫。
+    hyperparams = dict(hyperparams)
+    packed_id = summary.get("packed_model") or (summary.get("provenance") or {}).get("packed_model")
+    if packed_id:
+        from model_registry import scan_packed_models
+        entry = next((p for p in scan_packed_models() if p.get("id") == packed_id), None)
+        if entry is None:
+            print(f"{run_id} 的底模包裝模型 {packed_id} 不在 registry，無法安全接續")
+            return
+        hyperparams["model_name"] = entry["name"]
+        print(f"  底模＝包裝模型 {packed_id}（{entry['name']}）")
     cmd += ["--overrides_json", json.dumps(hyperparams)]
     print(f"[{run_id}] 接續...")
     _launch(cmd, getattr(args, "inline", False), run_id)
@@ -470,6 +501,18 @@ def _retrain_one(source_run_id: str, inline: bool) -> str:
     # ── 遞迴處理祖先 ─────────────────────────────────────────────────────────
     base_model_path = None
     ancestor_run_id = summary.get("base_run_id")
+    packed_id = summary.get("packed_model")
+    if packed_id:
+        # 底模是封包模型（prune 系列遮罩 checkpoint 烘焙而成）：直接用同一個封包重現，
+        # 不遞迴重跑祖先（prune 沒有 final checkpoint，且搜尋路徑讀 cfg["model_name"]）。
+        from model_registry import scan_packed_models
+        entry = next((p for p in scan_packed_models() if p.get("id") == packed_id), None)
+        if entry is None:
+            print(f"{source_run_id} 的底模包裝模型 {packed_id} 不在 registry，無法重現")
+            sys.exit(1)
+        orig_params = {**orig_params, "model_name": entry["name"]}
+        print(f"[retrain] 底模＝包裝模型 {packed_id}（不遞迴重現祖先）")
+        ancestor_run_id = None
     if ancestor_run_id:
         print(f"[retrain] 偵測到前置訓練 {ancestor_run_id}，先遞迴重現（inline）...")
         new_ancestor_id = _retrain_one(ancestor_run_id, inline=True)
@@ -509,6 +552,8 @@ def _retrain_one(source_run_id: str, inline: bool) -> str:
     provenance = {"retrain_of": source_run_id}
     if base_model_path:
         provenance["base_run_id"] = ancestor_run_id
+    if packed_id:
+        provenance.update(base_run_id=summary.get("base_run_id"), packed_model=packed_id)
 
     new_summary_path = _write_new_summary(
         exp_dir,
@@ -599,6 +644,13 @@ def cmd_continuetrain(args):
     if not config_path.exists():
         print(f"找不到設定檔：{config_path}")
         return
+    if packed_entry:
+        # 底模換成封包模型 → 生成衍生 config（只改 model_name），讓 config / config.txt /
+        # summary 都記錄真正的底模；resume / retrain 讀回來自然正確，不靠執行期 overrides。
+        src_config = config_name
+        config_name, config_path = _derive_config(method, config_name, config_path,
+                                                  {"model_name": packed_entry["name"]})
+        print(f"衍生 config：{config_name}（源 {src_config}，model_name → {packed_entry['name']}）")
 
     script_path = TRAIN_DIR / "scripts" / f"train_{method}.py"
     if not script_path.exists():
@@ -633,10 +685,7 @@ def cmd_continuetrain(args):
     print(f"\n[{run_id}] 接續訓練（源：{source_run_id} → {base_ckpt.name}"
           + (f"，底模＝包裝模型 {packed_entry['id']}" if packed_entry else "") + "）...")
     cmd = _train_cmd(script_path, config_name, exp_dir, new_summary_path, all_trains, all_vals)
-    if packed_entry:
-        # prune 搜尋路徑讀 cfg["model_name"]（非 --base_model），用既有的 --overrides_json 覆寫它
-        cmd += ["--overrides_json", json.dumps({"model_name": packed_entry["name"]})]
-    else:
+    if not packed_entry:   # 封包底模已寫在衍生 config 的 model_name；其餘情況走 --base_model
         cmd += ["--base_model", str(base_ckpt)]
 
     _launch(cmd, getattr(args, "inline", False), run_id)
@@ -946,6 +995,8 @@ def cmd_showmode(args):
 # ── chat subcommand ───────────────────────────────────────────────────────────
 
 def cmd_chat(args):
+    if not args.run_id:
+        return _launch_gui("chat_gui.py")
     from model_loader import load_model
     from chat import chat
     from chat_config import DEFAULT_CHECKPOINT
@@ -1066,7 +1117,7 @@ def _build_parser():
 
     # chat
     chp = sub.add_parser("chat", add_help=False)
-    chp.add_argument("run_id")
+    chp.add_argument("run_id", nargs="?", help="省略＝開對話 GUI（選模型 / 人格）")
     chp.add_argument("checkpoint", nargs="?", default="final")
 
     # compare-chat
@@ -1225,7 +1276,8 @@ HELP_TEXT = """\
   result inspect <run_id>
   result delete <run_id> [run_id ...]   ← 互動確認
   result delete <run_id> --force        ← 直接刪除
-  chat <run_id> [checkpoint]            ← 與訓練模型互動對話
+  chat                                  ← 對話 GUI（選模型 / checkpoint / 人格或 system）
+  chat <run_id> [checkpoint]            ← 與訓練模型互動對話（終端）
   compare-chat <run_id> [<run_id> ...]  ← 多模型對話對比（單一面板）
   list-models                            ← 列出所有可用模型（含階段：解除對齊／模型調整）
   mk-review                              ← prune / km_cos 等成績查看 GUI（按 T 看最佳格/最低 K）
@@ -1250,18 +1302,20 @@ USAGE_TEXT = """\
 """ + HELP_TEXT
 
 
+def _launch_gui(script: str, *argv: str):
+    """開 pipelines/ 下的 GUI 腳本（另起 python 程序，阻塞到視窗關閉）。各 GUI 指令共用。"""
+    import subprocess
+    subprocess.run([sys.executable, str(ROOT.parent / "pipelines" / script), *argv])
+
+
 def _launch_train_gui():
     """無任何參數時的預設介面：統一訓練 GUI（上方選訓練方式，預設 km_cos）。"""
-    import subprocess
-    gui = ROOT.parent / "pipelines" / "train_gui.py"
-    subprocess.run([sys.executable, str(gui)])
+    _launch_gui("train_gui.py")
 
 
 def cmd_mk_review(args):
     """mk 系列（prune / km_cos 等）成績查看 GUI：按 T 看最佳格/最低 K + checkpoint。"""
-    import subprocess
-    gui = ROOT.parent / "pipelines" / "mk_review_gui.py"
-    subprocess.run([sys.executable, str(gui)])
+    _launch_gui("mk_review_gui.py")
 
 
 def _repl(parser, dp, tp, rp, cp):

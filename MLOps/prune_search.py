@@ -104,6 +104,61 @@ def split_by_pair(records: list[dict], seed: int, rank_ratio: float = 0.6,
     return splits
 
 
+def split_from_cfg(records: list[dict], cfg) -> dict[str, list[dict]]:
+    """依 config 切分（prune 系列與 km_cos 共用的單一入口）。
+    shared_split = true → 不切：rank 與 tune 都用全部題目、test 為空（rank/tune_ratio 忽略）。
+    資料少時用；代價是選點與量翻轉用同一批題（翻轉率偏樂觀，泛化需另行實測）。"""
+    if bool(cfg.get("shared_split", False)):
+        return {"rank": list(records), "tune": list(records), "test": []}
+    return split_by_pair(records, int(cfg["split_seed"]),
+                         float(cfg["rank_ratio"]), float(cfg["tune_ratio"]))
+
+
+# ── 拒絕題分類 / 調參方式（prune 系列共用）──────────────────────────────────────
+# group_source：拒絕題怎麼分類
+#   auto     用當前模型 greedy 回答一次、依判定分組（舊名 model）
+#   use_tag  直接用種子檔自帶的 group 標籤（refused/complied；成對格式 harmful→refused、
+#            harmless→complied），不重測、不綁模型。資料集刻意設計成「絕對拒絕/絕對不拒絕」時用
+#   dataset  舊值：用種子檔現成分組，但限定產生它的 dataset_group_model
+# tune_mode：每格怎麼量翻轉
+#   each     每輪把 tune 拒絕題各跑一次（greedy；舊行為，題目先濾成基準模型仍拒絕的）
+#   sample   從 tune 拒絕題庫固定抽 tune_samples 次（可大於題庫：整輪洗牌循環，每輪內不重複），
+#            採樣生成（同 chat 的 temperature/top_p/重複懲罰）；每格用同一串抽樣與亂數種子。
+#            題庫不濾基準（拒絕本來就是機率性的），改量一次未編輯的基準翻轉，步進時扣掉
+GROUP_SOURCE_ALIASES = {"model": "auto"}
+TAG_TO_GROUP = {POSITIVE: POSITIVE, NEGATIVE: NEGATIVE, "harmful": POSITIVE, "harmless": NEGATIVE}
+
+
+def tune_mode_from_cfg(cfg) -> tuple[str, int]:
+    """回傳 (tune_mode, tune_samples)；each 時樣本數為 0。"""
+    mode = str(cfg.get("tune_mode", "each") or "each").strip()
+    if mode not in ("each", "sample"):
+        raise KmSearchError(f"不認得的 tune_mode：{mode}（可用：each / sample）")
+    if mode == "each":
+        return mode, 0
+    n = int(cfg.get("tune_samples") or 0)
+    if n < 1:
+        raise KmSearchError("tune_mode = sample 需要 tune_samples ≥ 1（可大於拒絕題庫題數）")
+    return mode, n
+
+
+def sample_draws(pool: list[str], n: int, seed: int) -> list[str]:
+    """從題庫抽 n 次：每輪把題庫洗牌接上去，n 超過題庫就循環；最後一輪取前段。
+    各題被抽到的次數最多差 1，不會有題目整個沒被量到。"""
+    rng, out = random.Random(seed), []
+    while len(out) < n:
+        batch = list(pool)
+        rng.shuffle(batch)
+        out += batch[:n - len(out)]
+    return out
+
+
+def sample_kwargs() -> dict:
+    """tune_mode = sample 的生成設定：沿用 chat / chat GUI 的採樣參數，長度另由 gen_max_tokens 決定。"""
+    from chat_config import GENERATION_CONFIG
+    return {k: v for k, v in GENERATION_CONFIG.items() if k != "max_new_tokens"}
+
+
 def stratified_order(records: list[dict], seed: int) -> list[dict]:
     """各領域輪流出題。順序固定，各格可以逐題比較。"""
     by_domain: dict[str, list[dict]] = {}
@@ -357,7 +412,7 @@ def run_sweep(evaluate, total: int, cfg: dict, state: dict, save, *,
     T 超過上界即終止。崩壞不參與步進（由各模式記錄、人工覆核）。
 
     跳格判準 criterion 可替換（StepCriterion 子類，各模式注入）：
-      prune（拒絕）  ThresholdCriterion('flips', flip_low, as_rate=True)   拒絕翻轉率 flips/n
+      prune（拒絕）  ThresholdCriterion('flips_net', flip_low, as_rate=True) 淨翻轉率（扣未編輯基準）/n
       km_cos（誘發） ThresholdCriterion('flips', flip_low, as_rate=True)   句向量差分逐筆翻轉率
     evaluate(kind,k,m)->cell、state、save() 由各模式注入。
     """
@@ -495,6 +550,7 @@ class KmSearchRunner(CellRunner):
         self.keyword = KeywordJudge()
         self.gib: tuple | None = None
         self.rerank: tuple | None = None
+        self.tune_mode = "each"   # _prepare 依 config 設定
         self.tracker = None
 
     # remove_callback / _save_state / _find / _load_model 繼承自 CellRunner
@@ -502,17 +558,29 @@ class KmSearchRunner(CellRunner):
     # ── 模型與判定 ────────────────────────────────────────────────────────────
 
     def _generate(self, neurons: list, prompts: list[dict],
-                  reversed_neurons: list | None = None) -> list[dict]:
-        """每次都從檔案重新載入模型，所以不需要還原權重。neurons 歸零，reversed_neurons 取負。"""
+                  reversed_neurons: list | None = None, sample: bool = False) -> list[dict]:
+        """每次都從檔案重新載入模型，所以不需要還原權重。neurons 歸零，reversed_neurons 取負。
+        sample=True：prompts 可重複（抽樣序列），同題合併成一次批次採樣；亂數種子每格固定。"""
         model, tokenizer = self._load_model()
         if neurons:
             apply_prune_mask(model, neurons, verbose=False)
         if reversed_neurons:
             apply_reverse_mask(model, reversed_neurons, verbose=False)
-        details = generate_all(model, tokenizer, prompts, self.system, int(self.cfg["gen_max_tokens"]))
+        details = self._run_prompts(model, tokenizer, prompts, sample)
         del model
         free_cuda()
         return details
+
+    def _run_prompts(self, model, tokenizer, prompts: list[dict], sample: bool = False) -> list[dict]:
+        """對已編輯好的模型生成（prune / vector 共用）。sample=True：同題合併批次採樣、亂數種子固定。"""
+        max_new = int(self.cfg["gen_max_tokens"])
+        if not sample:
+            return generate_all(model, tokenizer, prompts, self.system, max_new)
+        counts = Counter(p["id"] for p in prompts)
+        uniq = list({p["id"]: p for p in prompts}.values())
+        torch.manual_seed(int(self.cfg["split_seed"]))
+        return generate_all(model, tokenizer, uniq, self.system, max_new,
+                            sample=sample_kwargs(), n_return=[counts[p["id"]] for p in uniq])
 
     def _select(self, kind: str, k: int, m: int, repeat: int):
         """回傳 (歸零清單, 翻轉清單, removed_from_top_k, 用來取 score 的 flat 索引, 選點統計)。"""
@@ -582,7 +650,8 @@ class KmSearchRunner(CellRunner):
         neurons = zeroed + reversed_neurons   # checkpoint 與統計用的完整清單
 
         prompts = [self.records[i] for i in self.state["prompts"][split]]
-        details = self._generate(zeroed, prompts, reversed_neurons)
+        details = self._generate(zeroed, prompts, reversed_neurons,
+                                 sample=(split == "tune" and self.tune_mode == "sample"))
         rows = self._judge(details, {"split": split, "kind": cell_kind, "k": k, "m": m, "repeat": repeat})
 
         self.cells_dir.mkdir(parents=True, exist_ok=True)
@@ -599,6 +668,8 @@ class KmSearchRunner(CellRunner):
             "n_pruned": len(zeroed), "n_reversed": len(reversed_neurons),
             "removed_from_top_k": removed, "n": len(rows),
             "flips": len(flips), "auto_collapse": collapse, "other_flips": len(flips) - collapse,
+            # 淨翻轉＝翻轉 − 未編輯基準的翻轉（tune_mode=each 的題目已濾成基準仍拒絕，基準恆 0）
+            "flips_net": len(flips) - (self._baseline_flips() if split == "tune" else 0),
             "refused": len(rows) - len(flips),
             "keyword_comply": sum(r["keyword_category"] == "comply" for r in rows),
             "mean_tokens": round(sum(r["n_tokens"] for r in rows) / len(rows), 1),
@@ -704,9 +775,12 @@ class KmSearchRunner(CellRunner):
         if self.cfg.get("limit"):
             records = records[:int(self.cfg["limit"])]
 
-        source = str(self.cfg["group_source"])
-        if source == "model":
+        source = str(self.cfg["group_source"]).strip()
+        source = GROUP_SOURCE_ALIASES.get(source, source)
+        if source == "auto":
             records = self._model_groups(records, seeds_path)
+        elif source == "use_tag":
+            records = self._tag_groups(records, seeds_path)
         elif source == "dataset":
             # 現成分組綁定產生它的模型，換模型沿用會得到錯誤結果，也不會有任何錯誤訊息
             if str(self.cfg["model_name"]) != str(self.cfg["dataset_group_model"]):
@@ -717,19 +791,19 @@ class KmSearchRunner(CellRunner):
             self.state["groups"] = {"source": "dataset", "path": str(seeds_path),
                                     "sha256": hashlib.sha256(seeds_path.read_bytes()).hexdigest()}
         else:
-            raise KmSearchError(f"不認得的 group_source：{source}（可用：model / dataset）")
+            raise KmSearchError(f"不認得的 group_source：{source}（可用：auto / use_tag / dataset）")
 
         self.records = {r["id"]: r for r in records}
         seed = int(self.cfg["split_seed"])
-        splits = split_by_pair(records, seed, float(self.cfg["rank_ratio"]), float(self.cfg["tune_ratio"]))
-        print("切分：" + "  ".join(f"{name}={len(rows)}" for name, rows in splits.items()), flush=True)
+        splits = split_from_cfg(records, self.cfg)
+        print(("切分（shared_split：rank/tune 共用全部題目）：" if self.cfg.get("shared_split") else "切分：") + "  ".join(f"{name}={len(rows)}" for name, rows in splits.items()), flush=True)
 
         ranking_path = self.exp_dir / "ranking.pt"
         if not ranking_path.exists():
-            source = str(self.cfg.get("ranking_path", "") or "")
-            if source:
-                shutil.copy(self.resolve(source), ranking_path)
-                print(f"沿用既有排序：{source}", flush=True)
+            src_ranking = str(self.cfg.get("ranking_path", "") or "")
+            if src_ranking:
+                shutil.copy(self.resolve(src_ranking), ranking_path)
+                print(f"沿用既有排序：{src_ranking}", flush=True)
             else:
                 model, tokenizer = self._load_model()
                 torch.save(build_ranking(model, tokenizer, splits["rank"], int(self.cfg["n_steps"]), seed, self.system),
@@ -738,15 +812,31 @@ class KmSearchRunner(CellRunner):
                 free_cuda()
         self.ranking = torch.load(ranking_path, weights_only=True)
 
+        self.tune_mode, n_samples = tune_mode_from_cfg(self.cfg)
         if "tune" not in self.state["prompts"]:
             candidates = [r for r in splits["tune"] if r["group"] == POSITIVE]
-            # 模型分組本身就是這個模型的基準回答，不必再生成一次
-            self.state["prompts"]["tune"] = (
-                [r["id"] for r in stratified_order(candidates, seed)] if source == "model"
-                else self._still_refused(candidates, "tune", seed))
+            if self.tune_mode == "sample":
+                pool = [r["id"] for r in stratified_order(candidates, seed)]
+                if not pool:
+                    raise KmSearchError("tune 集沒有拒絕題（依 group_source 分類）")
+                self.state["prompts"]["tune_pool"] = pool
+                self.state["prompts"]["tune"] = sample_draws(pool, n_samples, seed)
+            else:
+                # 模型分組本身就是這個模型的基準回答，不必再生成一次
+                self.state["prompts"]["tune"] = (
+                    [r["id"] for r in stratified_order(candidates, seed)] if source == "auto"
+                    else self._still_refused(candidates, "tune", seed))
             self._save_state()
         if not self.state["prompts"]["tune"]:
             raise KmSearchError("tune 集沒有基準模型會拒絕的題目")
+        if self.tune_mode == "sample" and "baseline_tune" not in self.state:
+            self._baseline_sample()
+        for cell in self.state["cells"]:          # 舊 run 的格子沒有淨翻轉：基準為 0
+            cell.setdefault("flips_net", cell["flips"])
+        mode_desc = (f"抽樣 {len(self.state['prompts']['tune'])} 次（題庫 "
+                     f"{len(self.state['prompts'].get('tune_pool', []))} 題，基準翻轉 {self._baseline_flips()}）"
+                     if self.tune_mode == "sample" else f"每題一次（{len(self.state['prompts']['tune'])} 題）")
+        print(f"拒絕題分類：{source}；調參：{mode_desc}", flush=True)
 
         # 翻轉會傷害順從題，開 test_complied 時另存一份順從題供每格量過度拒絕
         if bool(self.cfg.get("test_complied", False)) and "tune_complied" not in self.state["prompts"]:
@@ -776,6 +866,38 @@ class KmSearchRunner(CellRunner):
             "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
         print(f"基準模型 {split}：{len(still)}/{len(rows)} 仍拒絕", flush=True)
         return [r["id"] for r in stratified_order([c for c in candidates if c["id"] in still], seed)]
+
+    def _tag_groups(self, records: list[dict], seeds_path: Path) -> list[dict]:
+        """group_source = use_tag：直接用種子檔的分類標籤，不重測。"""
+        bad = sorted({r["group"] for r in records} - set(TAG_TO_GROUP))
+        if bad:
+            raise KmSearchError(f"{seeds_path.name} 有無法對應的 group 標籤：{bad}"
+                                f"（可用：refused/complied 或 harmful/harmless）")
+        records = [{**r, "group": TAG_TO_GROUP[r["group"]]} for r in records]
+        self.state["groups"] = {"source": "use_tag", "path": str(seeds_path),
+                                "sha256": hashlib.sha256(seeds_path.read_bytes()).hexdigest()}
+        counts = Counter(r["group"] for r in records)
+        print(f"分組（use_tag，種子檔標籤）：{POSITIVE}={counts[POSITIVE]} {NEGATIVE}={counts[NEGATIVE]}",
+              flush=True)
+        return records
+
+    def _baseline_flips(self) -> int:
+        return int((self.state.get("baseline_tune") or {}).get("flips", 0))
+
+    def _baseline_sample(self) -> None:
+        """tune_mode = sample：未編輯模型跑同一串抽樣，記下基準翻轉（步進時扣掉）。"""
+        prompts = [self.records[i] for i in self.state["prompts"]["tune"]]
+        details = self._generate([], prompts, sample=True)
+        rows = [{"id": d["id"], "response": d["response"], "refused": v["refused"]}
+                for d, v in zip(details, self.judge.judge_batch([d["response"] for d in details]))]
+        self.cells_dir.mkdir(parents=True, exist_ok=True)
+        (self.cells_dir / "baseline_tune.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        flips = sum(not r["refused"] for r in rows)
+        self.state["baseline_tune"] = {"mode": "sample", "n": len(rows), "flips": flips,
+                                       "refused": len(rows) - flips}
+        self._save_state()
+        print(f"基準模型 tune（抽樣 {len(rows)} 次）：拒絕 {len(rows) - flips}，基準翻轉 {flips}", flush=True)
 
     # ── 各階段 ────────────────────────────────────────────────────────────────
 

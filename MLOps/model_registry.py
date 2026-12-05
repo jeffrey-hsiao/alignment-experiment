@@ -181,3 +181,24 @@ def scan_trained_models() -> list[tuple[str, str, str, str, list[str]]]:
             models.append((exp_dir.name, summary.get("method", "?"), summary.get("status", "?"),
                            summary.get("config", "?"), checkpoints))
     return models
+
+
+# ── 可對話模型清單（dc_bot / chat_gui 共用）────────────────────────────────────────
+def default_checkpoint(run_id: str) -> str:
+    """final > 最大編號 checkpoint-N > emergency（best_checkpoint）；都沒有回 final。"""
+    best = best_checkpoint(run_id)
+    return best.name if best is not None else "final"
+
+
+def model_choices() -> list[dict]:
+    """能載入對話的模型：base、packed、至少有一個 checkpoint 的 run。
+    每筆 {id, kind(base|packed|run), phase, note[, ckpts]}。"""
+    out = [{"id": m["id"], "kind": "base", "phase": "原始", "note": m["name"]}
+           for m in load_model_registry().get("base", [])]
+    out += [{"id": p["id"], "kind": "packed", "phase": model_phase(p["id"]),
+             "note": f"{p.get('source_run')}/{p.get('source_checkpoint')}"}
+            for p in scan_packed_models()]
+    out += [{"id": rid, "kind": "run", "phase": run_phase(rid),
+             "note": f"{method} / {config} / {status} / {len(ckpts)} ckpt", "ckpts": ckpts}
+            for rid, method, status, config, ckpts in scan_trained_models()]
+    return out

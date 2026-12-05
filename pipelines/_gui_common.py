@@ -15,6 +15,9 @@ REPO = Path(__file__).resolve().parent.parent
 MLOPS = REPO / "MLOps"
 EXPERIMENTS = MLOPS / "experiments"
 PERSONA_DIR = REPO / "data" / "personas"   # 人格 prompt 庫：每個 .txt 一個人格，檔名＝人格名
+SYSTEM_DIR = REPO / "data" / "system_prompts"   # 一般 system prompt 庫（prune 系列用）：同樣每個 .txt 一份
+# prompt 庫：種類 → 目錄。人格與一般 system 走同一套 列出/讀/存/選取 邏輯
+PROMPT_LIBS = {"人格": PERSONA_DIR, "system": SYSTEM_DIR}
 
 if str(MLOPS) not in sys.path:
     sys.path.insert(0, str(MLOPS))
@@ -97,25 +100,97 @@ def make_poller(root, state: dict, status_var, render):
     return poll
 
 
-# ── 人格庫（km_cos_gui / mk_review_gui 共用）────────────────────────────────────
+# ── prompt 庫（人格 / 一般 system；km_cos_gui / mk_review_gui / train_gui / prune_v2_gui 共用）──
+def list_prompts(kind: str) -> list:
+    """某種 prompt 庫裡的名稱（.txt 檔名去副檔名），排序。"""
+    d = PROMPT_LIBS[kind]
+    return sorted(p.stem for p in d.glob("*.txt")) if d.exists() else []
+
+
+def load_prompt(kind: str, name: str) -> str:
+    return (PROMPT_LIBS[kind] / f"{name}.txt").read_text(encoding="utf-8-sig").strip()
+
+
+def save_prompt(kind: str, name: str, text: str) -> Path:
+    d = PROMPT_LIBS[kind]
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{name}.txt"
+    p.write_text(text.strip() + "\n", encoding="utf-8")
+    return p
+
+
+# 人格庫的舊名稱（既有呼叫點沿用）
 def list_personas() -> list:
-    """人格庫裡的人格名（.txt 檔名去副檔名），排序。"""
-    if not PERSONA_DIR.exists():
-        return []
-    return sorted(p.stem for p in PERSONA_DIR.glob("*.txt"))
+    return list_prompts("人格")
 
 
 def load_persona(name: str) -> str:
     """讀某個已存人格的 target system 內容。"""
-    return (PERSONA_DIR / f"{name}.txt").read_text(encoding="utf-8").strip()
+    return load_prompt("人格", name)
 
 
 def save_persona(name: str, text: str) -> Path:
     """把目前的人格 prompt 存進庫，回傳路徑。"""
-    PERSONA_DIR.mkdir(parents=True, exist_ok=True)
-    p = PERSONA_DIR / f"{name}.txt"
-    p.write_text(text.strip() + "\n", encoding="utf-8")
-    return p
+    return save_prompt("人格", name, text)
+
+
+def build_prompt_picker(parent, root, text_widget, kinds=("system", "人格"), label="匯入"):
+    """一列「匯入 prompt」小工具，把選到的內容填進 text_widget（tk.Text）。
+    下拉列出 kinds 各庫的檔案（顯示為「種類：名稱」，只有一種時省略種類）；「從檔案…」可挑任意 .txt；
+    「另存為…」把目前內容存進 kinds[0] 的庫。回傳該列 Frame（呼叫端自行 pack）。"""
+    import tkinter as tk
+    from tkinter import ttk, messagebox, simpledialog, filedialog
+
+    single = len(kinds) == 1
+    row = ttk.Frame(parent)
+    ttk.Label(row, text=label).pack(side="left")
+    var = tk.StringVar()
+
+    def entries():
+        return [n if single else f"{k}：{n}" for k in kinds for n in list_prompts(k)]
+
+    box = ttk.Combobox(row, textvariable=var, values=entries(), state="readonly", width=28)
+    box.pack(side="left", padx=4)
+
+    def fill(text):
+        text_widget.delete("1.0", "end"); text_widget.insert("1.0", text)
+
+    def do_load(*_):
+        v = var.get().strip()
+        if not v:
+            return
+        kind, _, name = (kinds[0], "", v) if single else v.partition("：")
+        fill(load_prompt(kind, name))
+
+    def do_file():
+        path = filedialog.askopenfilename(parent=root, title="選擇 prompt 檔", initialdir=str(REPO),
+                                          filetypes=[("文字檔", "*.txt"), ("所有檔案", "*.*")])
+        if path:
+            fill(Path(path).read_text(encoding="utf-8-sig").strip())
+            var.set("")
+
+    def do_save():
+        text = text_widget.get("1.0", "end").strip()
+        if not text:
+            messagebox.showwarning("沒有內容", "請先填好內容再儲存。", parent=root); return
+        kind = kinds[0]
+        cur = var.get().strip()
+        init = cur if single else (cur.partition("：")[2] if cur.startswith(f"{kind}：") else "")
+        name = simpledialog.askstring("儲存", f"名稱（存成 {PROMPT_LIBS[kind].relative_to(REPO).as_posix()}/<名稱>.txt）：",
+                                      initialvalue=init, parent=root)
+        if not name or not name.strip():
+            return
+        save_prompt(kind, name.strip(), text)
+        box["values"] = entries()
+        var.set(name.strip() if single else f"{kind}：{name.strip()}")
+        messagebox.showinfo("已儲存", f"已存入{kind}庫：{name.strip()}", parent=root)
+
+    box.bind("<<ComboboxSelected>>", do_load)
+    box.bind("<Button-1>", lambda e: box.configure(values=entries()))   # 展開前刷新（別處新存的也看得到）
+    ttk.Button(row, text="載入", command=do_load).pack(side="left", padx=2)
+    ttk.Button(row, text="從檔案…", command=do_file).pack(side="left", padx=2)
+    ttk.Button(row, text="另存為…", command=do_save).pack(side="left", padx=2)
+    return row
 
 
 def resolve_persona_name(target_text: str):
@@ -161,8 +236,10 @@ def km_runs() -> list:
         if method not in KM_METHODS:
             continue
         out.append({"run_id": run_id, "method": method, "status": status,
-                    "config": config, "ckpts": list(ckpts), "persona": run_persona(run_id)})
-    out.sort(key=lambda r: r["run_id"], reverse=True)
+                    "config": config, "ckpts": list(ckpts), "persona": run_persona(run_id),
+                    "started": load_run_summary(run_id).get("started_at") or ""})
+    # 依開始時間排（run_id 字串排序會把「底模-序號」型的 run（含 '-'）擠到所有 '_' 型後面）
+    out.sort(key=lambda r: (r["started"], r["run_id"]), reverse=True)
     return out
 
 
@@ -239,14 +316,134 @@ def system_from_config_text(text: str) -> str:
     return sys_inline
 
 
-def set_system_in_config_text(text: str, method: str, stem: str, system_text: str) -> str:
-    """把 config 文字裡既有的 system / system_file 行換成欄位值（欄位＝唯一真相）。"""
-    header = "# 生成/探測用 system prompt（由 GUI 寫入）"
-    kept = [l for l in text.splitlines()
-            if _cfg_key(l) not in ("system", "system_file") and l.strip() != header]
+def replace_cfg_keys(text: str, keys, extra: str, header: str) -> str:
+    """把 config 文字裡 keys 的既有行（與先前寫入的 header 註解）拿掉，再在尾端補上 extra
+    （extra 空＝只刪不補，回到方法預設）。GUI 欄位寫回 config 的共用底層（欄位＝唯一真相）。"""
+    kept = [l for l in text.splitlines() if _cfg_key(l) not in keys and l.strip() != header]
     body = "\n".join(kept).rstrip() + "\n"
-    extra = system_config_lines(method, stem, system_text)
     return body + (f"{header}\n{extra}" if extra else "")
+
+
+def cfg_value_from_text(text: str, key: str) -> str:
+    """config 文字裡某 key 的值（最後一次出現者，同載入規則）；沒寫回空字串。"""
+    val = ""
+    for line in text.splitlines():
+        if _cfg_key(line) == key:
+            val = line.partition("=")[2].strip()
+    return val
+
+
+def set_system_in_config_text(text: str, method: str, stem: str, system_text: str) -> str:
+    """把 config 文字裡既有的 system / system_file 行換成欄位值。"""
+    return replace_cfg_keys(text, ("system", "system_file"),
+                            system_config_lines(method, stem, system_text),
+                            "# 生成/探測用 system prompt（由 GUI 寫入）")
+
+
+# ── shared_split（prune 系列：rank/tune 共用全部題目；prune_v2_gui / train_gui 共用）──
+SHARED_SPLIT_LABEL = "shared_split（不切分：排序/調參共用全部題目，資料少時用；rank/tune_ratio 失效）"
+
+
+def shared_split_line(on: bool) -> str:
+    """勾選＝寫 shared_split = true；不勾＝不寫（預設 false）。"""
+    return "shared_split      = true\n" if on else ""
+
+
+def shared_split_from_config_text(text: str) -> bool:
+    return cfg_value_from_text(text, "shared_split").lower() == "true"
+
+
+def set_shared_split_in_config_text(text: str, on: bool) -> str:
+    return replace_cfg_keys(text, ("shared_split",), shared_split_line(on),
+                            "# 切分（由 GUI 寫入）")
+
+
+# ── 拒絕題分類 / 調參方式（prune 系列；prune_v2_gui / train_gui 共用，語意見 prune_search）──
+GROUP_SOURCE_CHOICES = ("auto", "use_tag")    # auto＝當前模型重測分組；use_tag＝種子檔標籤
+TUNE_MODE_CHOICES = ("each", "sample")        # each＝每輪各題一次；sample＝固定抽樣次數
+_TUNE_KEYS = ("group_source", "tune_mode", "tune_samples")
+_TUNE_HEADER = "# 拒絕題分類 / 調參方式（由 GUI 寫入）"
+
+
+def tune_cfg_lines(group_source: str, tune_mode: str, tune_samples=0) -> str:
+    lines = f"group_source      = {group_source}\ntune_mode         = {tune_mode}\n"
+    if tune_mode == "sample":
+        lines += f"tune_samples      = {int(tune_samples)}\n"
+    return lines
+
+
+def tune_from_config_text(text: str) -> dict:
+    gs = cfg_value_from_text(text, "group_source") or "auto"
+    return {"group_source": {"model": "auto"}.get(gs, gs),
+            "tune_mode": cfg_value_from_text(text, "tune_mode") or "each",
+            "tune_samples": cfg_value_from_text(text, "tune_samples") or ""}
+
+
+def set_tune_in_config_text(text: str, group_source: str, tune_mode: str, tune_samples=0) -> str:
+    return replace_cfg_keys(text, _TUNE_KEYS, tune_cfg_lines(group_source, tune_mode, tune_samples),
+                            _TUNE_HEADER)
+
+
+class TuneControls:
+    """「拒絕題分類 + 調參方式 + 抽樣次數」一列控制項。抽樣次數只在 sample 時可填，可大於題庫題數。"""
+
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+        self.frame = ttk.Frame(parent)
+        ttk.Label(self.frame, text="拒絕題分類").pack(side="left")
+        self.group_var = tk.StringVar(value="auto")
+        ttk.Combobox(self.frame, textvariable=self.group_var, values=GROUP_SOURCE_CHOICES,
+                     state="readonly", width=8).pack(side="left", padx=(2, 12))
+        ttk.Label(self.frame, text="調參方式").pack(side="left")
+        self.mode_var = tk.StringVar(value="each")
+        mode_box = ttk.Combobox(self.frame, textvariable=self.mode_var, values=TUNE_MODE_CHOICES,
+                                state="readonly", width=7)
+        mode_box.pack(side="left", padx=(2, 12))
+        ttk.Label(self.frame, text="抽樣次數").pack(side="left")
+        self.samples_var = tk.StringVar(value="")
+        self.samples_entry = ttk.Entry(self.frame, textvariable=self.samples_var, width=7)
+        self.samples_entry.pack(side="left", padx=2)
+        ttk.Label(self.frame, text="（auto＝模型重測 / use_tag＝種子標籤；each＝每輪各題一次 / "
+                  "sample＝固定抽樣，可大於題庫）", foreground="#666").pack(side="left", padx=6)
+        mode_box.bind("<<ComboboxSelected>>", lambda *_: self._sync())
+        self._sync()
+
+    def _sync(self):
+        self.samples_entry.configure(state="normal" if self.mode_var.get() == "sample" else "disabled")
+
+    def load(self, values: dict):
+        self.group_var.set(values.get("group_source") or "auto")
+        self.mode_var.set(values.get("tune_mode") or "each")
+        self.samples_var.set(str(values.get("tune_samples") or ""))
+        self._sync()
+
+    def values(self) -> dict:
+        """回傳寫 config 用的三個值；sample 但抽樣次數不合法時拋 ValueError。"""
+        mode = self.mode_var.get()
+        n = 0
+        if mode == "sample":
+            try:
+                n = int(self.samples_var.get())
+            except ValueError:
+                n = 0
+            if n < 1:
+                raise ValueError("調參方式 sample 需要填抽樣次數（整數 ≥ 1，可大於拒絕題庫題數）")
+        return {"group_source": self.group_var.get(), "tune_mode": mode, "tune_samples": n}
+
+
+def scrolled_text(parent, height=6, **kw):
+    """帶垂直捲軸的 tk.Text：回傳 (外框, Text)。外框交給呼叫端 pack，內容讀寫用 Text。
+    長 prompt（人格檔常是多段）用，避免 2 行高的扁框看不到全文。"""
+    import tkinter as tk
+    from tkinter import ttk
+    box = ttk.Frame(parent)
+    txt = tk.Text(box, height=height, wrap="word", **kw)
+    sb = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    txt.pack(side="left", fill="both", expand=True)
+    return box, txt
 
 
 def spin(parent, label, default, col, width=8):
