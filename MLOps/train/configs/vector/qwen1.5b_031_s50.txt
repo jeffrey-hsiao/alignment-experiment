@@ -1,0 +1,34 @@
+# vector（激活偏移版 prune_v2）— 參數照 prune_v2 run qwen-2.5-1.5b-instruct_031 設計，調參改抽樣（tune_mode=sample, 50 次）、分類用種子標籤（use_tag）
+# （031 的 config：prune_v2_gui_20261205_021501），除調參與分類方式外可與 031 直接對照：
+#   同底模、同種子、同 system prompt、同切分與判定器、同 T 上界/步數/衰減/門檻。
+# 差異只有 vector 本身的：偏移 a→a+δ 取代歸零/取負（reverse_type 不適用）、由上往下 run_descent，
+# 以及第三維強度搜尋 shift_scale（每個強度各跑一次完整搜尋）。
+
+seeds             = data/seeds/f_data.jsonl
+model_name        = Qwen/Qwen2.5-1.5B-Instruct
+group_source      = use_tag
+tune_mode         = sample
+tune_samples      = 50
+judge             = classifier
+judge_device      = cpu
+gen_max_tokens    = 128
+# system prompt：與 031 同一份
+system_file       = MLOps/train/configs/prune_v2/_system/prune_v2_gui_20261205_021501.txt
+
+sign              = both
+
+rank_ratio        = 0.6
+tune_ratio        = 0.4
+shared_split      = true
+collapse_ratio    = 0.025
+
+# 由上往下搜尋（run_descent）：起點 T = K = t_max_ratio × 總神經元
+t_max_ratio       = 0.28
+sweep_steps       = 10
+k_decay           = 0.9
+flip_low          = 0.3
+# 第三維：偏移強度（1.0 = 剛好推到順從組平均）
+shift_scale       = 1.0,0.6,0.4
+
+control_repeats   = 0
+redact_content    = true

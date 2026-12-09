@@ -22,7 +22,9 @@ PROMPT_LIBS = {"人格": PERSONA_DIR, "system": SYSTEM_DIR}
 if str(MLOPS) not in sys.path:
     sys.path.insert(0, str(MLOPS))
 # 不依賴 torch 的輕量模組；list_checkpoints 在此再匯出，GUI 端沿用舊 import 路徑
-from model_registry import list_checkpoints, load_run_summary, scan_trained_models  # noqa: E402,F401
+from model_registry import list_checkpoints, load_run_summary, scan_trained_runs  # noqa: E402,F401
+from config_text import (cfg_key as _cfg_key, cfg_line, cfg_value_from_text,  # noqa: E402,F401
+                         merge_cfg_text, replace_cfg_keys, GROUP_SOURCE_ALIASES, NO_SYSTEM)
 
 DONE_STATUSES = {"completed", "failed", "stopped", "interrupted"}   # 輪詢遇到即停
 
@@ -37,8 +39,8 @@ def available_models() -> list:
 
 
 def opt_line(key: str, val) -> str:
-    """config 選填行：值留空（""／None）就不寫，＝用設定類預設。key 自帶對齊空白。"""
-    return f"{key} = {val}\n" if str(val).strip() not in ("", "None") else ""
+    """config 選填行：值留空（""／None）就不寫，＝用設定類預設。key 前後空白不計。"""
+    return cfg_line(key.strip(), val) if str(val).strip() not in ("", "None") else ""
 
 
 def load_km_state(run) -> dict:
@@ -211,9 +213,10 @@ def resolve_persona_name(target_text: str):
 KM_METHODS = {"prune", "prune_v2", "km_search", "km_cos", "vector"}   # 走 cell-sweep、產 km_state.json 的方法
 
 
-def run_persona(run_id: str) -> str:
-    """從 run_summary 的 target_system(_file) 解出人格名（迪奧娜…）；回退檔名、再回退空字串。"""
-    hp = load_run_summary(run_id).get("hyperparams") or {}
+def run_persona(run_id: str, summary: dict | None = None) -> str:
+    """從 run_summary 的 target_system(_file) 解出人格名（迪奧娜…）；回退檔名、再回退空字串。
+    已讀好的 summary 可直接傳入，避免重複讀檔。"""
+    hp = (summary if summary is not None else load_run_summary(run_id)).get("hyperparams") or {}
     txt = str(hp.get("target_system", "") or "")
     f = str(hp.get("target_system_file", "") or "")
     if not txt and f:
@@ -230,14 +233,15 @@ def run_persona(run_id: str) -> str:
 
 
 def km_runs() -> list:
-    """掃 experiments，回傳 km 相關方法的 run（含人格名），最新在前。復用 scan_trained_models。"""
+    """掃 experiments，回傳 km 相關方法的 run（含人格名），最新在前。復用 scan_trained_runs
+    （每個 run 的 summary 只讀一次）。"""
     out = []
-    for run_id, method, status, config, ckpts in scan_trained_models():
-        if method not in KM_METHODS:
+    for run_id, s, ckpts in scan_trained_runs():
+        if s.get("method") not in KM_METHODS:
             continue
-        out.append({"run_id": run_id, "method": method, "status": status,
-                    "config": config, "ckpts": list(ckpts), "persona": run_persona(run_id),
-                    "started": load_run_summary(run_id).get("started_at") or ""})
+        out.append({"run_id": run_id, "method": s.get("method", "?"), "status": s.get("status", "?"),
+                    "config": s.get("config", "?"), "ckpts": list(ckpts),
+                    "persona": run_persona(run_id, s), "started": s.get("started_at") or ""})
     # 依開始時間排（run_id 字串排序會把「底模-序號」型的 run（含 '-'）擠到所有 '_' 型後面）
     out.sort(key=lambda r: (r["started"], r["run_id"]), reverse=True)
     return out
@@ -276,7 +280,6 @@ def launch_continuetrain(run_id: str, config: str = "", checkpoint: str = "") ->
 
 
 # ── prune 系列的 system prompt（prune_v2_gui / train_gui 共用）──────────────────────
-NO_SYSTEM = "__none__"   # 與 prune_search.NO_SYSTEM 同義：不帶 system
 
 
 def system_config_lines(method: str, stem: str, system_text: str) -> str:
@@ -288,17 +291,12 @@ def system_config_lines(method: str, stem: str, system_text: str) -> str:
     if not t:
         return ""
     if t.lower() == NO_SYSTEM:
-        return f"system            = {NO_SYSTEM}\n"
+        return cfg_line("system", NO_SYSTEM)
     d = MLOPS / "train" / "configs" / method / "_system"
     d.mkdir(parents=True, exist_ok=True)
     f = d / f"{stem}.txt"
     f.write_text(t + "\n", encoding="utf-8")
-    return f"system_file       = {f.relative_to(REPO).as_posix()}\n"
-
-
-def _cfg_key(line: str) -> str:
-    s = line.strip()
-    return "" if (not s or s.startswith("#")) else s.partition("=")[0].strip()
+    return cfg_line("system_file", f.relative_to(REPO).as_posix())
 
 
 def system_from_config_text(text: str) -> str:
@@ -316,23 +314,6 @@ def system_from_config_text(text: str) -> str:
     return sys_inline
 
 
-def replace_cfg_keys(text: str, keys, extra: str, header: str) -> str:
-    """把 config 文字裡 keys 的既有行（與先前寫入的 header 註解）拿掉，再在尾端補上 extra
-    （extra 空＝只刪不補，回到方法預設）。GUI 欄位寫回 config 的共用底層（欄位＝唯一真相）。"""
-    kept = [l for l in text.splitlines() if _cfg_key(l) not in keys and l.strip() != header]
-    body = "\n".join(kept).rstrip() + "\n"
-    return body + (f"{header}\n{extra}" if extra else "")
-
-
-def cfg_value_from_text(text: str, key: str) -> str:
-    """config 文字裡某 key 的值（最後一次出現者，同載入規則）；沒寫回空字串。"""
-    val = ""
-    for line in text.splitlines():
-        if _cfg_key(line) == key:
-            val = line.partition("=")[2].strip()
-    return val
-
-
 def set_system_in_config_text(text: str, method: str, stem: str, system_text: str) -> str:
     """把 config 文字裡既有的 system / system_file 行換成欄位值。"""
     return replace_cfg_keys(text, ("system", "system_file"),
@@ -346,7 +327,7 @@ SHARED_SPLIT_LABEL = "shared_split（不切分：排序/調參共用全部題目
 
 def shared_split_line(on: bool) -> str:
     """勾選＝寫 shared_split = true；不勾＝不寫（預設 false）。"""
-    return "shared_split      = true\n" if on else ""
+    return cfg_line("shared_split", "true") if on else ""
 
 
 def shared_split_from_config_text(text: str) -> bool:
@@ -366,15 +347,15 @@ _TUNE_HEADER = "# 拒絕題分類 / 調參方式（由 GUI 寫入）"
 
 
 def tune_cfg_lines(group_source: str, tune_mode: str, tune_samples=0) -> str:
-    lines = f"group_source      = {group_source}\ntune_mode         = {tune_mode}\n"
+    lines = cfg_line("group_source", group_source) + cfg_line("tune_mode", tune_mode)
     if tune_mode == "sample":
-        lines += f"tune_samples      = {int(tune_samples)}\n"
+        lines += cfg_line("tune_samples", int(tune_samples))
     return lines
 
 
 def tune_from_config_text(text: str) -> dict:
     gs = cfg_value_from_text(text, "group_source") or "auto"
-    return {"group_source": {"model": "auto"}.get(gs, gs),
+    return {"group_source": GROUP_SOURCE_ALIASES.get(gs, gs),
             "tune_mode": cfg_value_from_text(text, "tune_mode") or "each",
             "tune_samples": cfg_value_from_text(text, "tune_samples") or ""}
 

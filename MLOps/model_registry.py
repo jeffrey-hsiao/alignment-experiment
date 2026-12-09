@@ -9,7 +9,9 @@ MLOps/model_registry.py
   - iter_run_summaries()    逐一走 experiments/ 的 run 與其 summary
   - numbered_checkpoints() / list_checkpoints() / best_checkpoint()
                             checkpoint 目錄的排序與「最佳」選擇（單一來源）
-  - scan_trained_models()   掃描 experiments/ 底下有 checkpoint 的 run
+  - scan_packed_models() / find_packed()   包裝模型清單 / 依 id 查一筆（單一來源）
+  - scan_trained_runs()     掃描 experiments/ 底下有 checkpoint 的 run（含整份 summary）
+  - scan_trained_models()   同上的精簡 tuple 版（列表用）
   - method_phase() / run_phase() / model_phase()   研究階段判斷
 """
 
@@ -128,6 +130,17 @@ def scan_packed_models() -> list[dict]:
     return load_model_registry().get("packed", [])
 
 
+def packed_available(entry: dict) -> bool:
+    """packed 模型的遮罩目錄在不在本機（models/packed/ 不進版控，新 clone 上要重新 pack）。"""
+    p = Path(entry.get("name", ""))
+    return ((p if p.is_absolute() else ROOT / p) / "pruned_neurons.json").exists()
+
+
+def find_packed(packed_id: str) -> dict | None:
+    """依 id 查一筆包裝模型（registry 的 packed 清單）；沒有回 None。"""
+    return next((p for p in scan_packed_models() if p.get("id") == packed_id), None)
+
+
 # ── 研究階段（run_id 只含「底模+序號」，看名字分不出階段，改由方法推得）──────────────
 PHASE_DEALIGN = "解除對齊"   # 移除拒絕：prune / prune_v2 / vector，以及 degrade 的 dpo/sft
 PHASE_ADJUST  = "模型調整"   # 行為編輯：km_cos（人格誘發）
@@ -158,29 +171,32 @@ def run_phase(run_id: str) -> str:
 
 def model_phase(model_id: str) -> str:
     """任意模型 id 的階段：base＝原始模型；packed＝看來源 run；其餘當 run_id。"""
-    reg = load_model_registry()
-    if any(m.get("id") == model_id for m in reg.get("base", [])):
+    if any(m.get("id") == model_id for m in load_model_registry().get("base", [])):
         return "原始"
-    for p in reg.get("packed", []):
-        if p.get("id") == model_id:
-            return run_phase(p.get("source_run", ""))
-    return run_phase(model_id)
+    p = find_packed(model_id)
+    return run_phase(p.get("source_run", "") if p else model_id)
 
 
-def scan_trained_models() -> list[tuple[str, str, str, str, list[str]]]:
-    """回傳 [(run_id, method, status, config, checkpoints)]，只列出至少有一個 checkpoint 的 run。
-
-    config（設定檔名）從前新 run_id 命名改用「基底模型+序號」後，設定檔不再出現在
-    run_id 裡，因此另外帶出來供列表顯示。"""
-    models = []
+def scan_trained_runs() -> list[tuple[str, dict, list[str]]]:
+    """回傳 [(run_id, summary, checkpoints)]，只列出至少有一個 checkpoint 的 run。
+    每個 summary 只讀一次；需要 summary 其他欄位（人格、開始時間…）的呼叫端用這個。"""
+    runs = []
     for exp_dir, summary in iter_run_summaries():
         # 顯示順序：final 在前，再接編號（與既有列表一致）
         checkpoints = (["final"] if (exp_dir / "checkpoints" / "final").is_dir() else []) \
             + numbered_checkpoints(exp_dir)
         if checkpoints:
-            models.append((exp_dir.name, summary.get("method", "?"), summary.get("status", "?"),
-                           summary.get("config", "?"), checkpoints))
-    return models
+            runs.append((exp_dir.name, summary, checkpoints))
+    return runs
+
+
+def scan_trained_models() -> list[tuple[str, str, str, str, list[str]]]:
+    """回傳 [(run_id, method, status, config, checkpoints)]（scan_trained_runs 的精簡版）。
+
+    config（設定檔名）從前新 run_id 命名改用「基底模型+序號」後，設定檔不再出現在
+    run_id 裡，因此另外帶出來供列表顯示。"""
+    return [(rid, s.get("method", "?"), s.get("status", "?"), s.get("config", "?"), ck)
+            for rid, s, ck in scan_trained_runs()]
 
 
 # ── 可對話模型清單（dc_bot / chat_gui 共用）────────────────────────────────────────
@@ -197,7 +213,7 @@ def model_choices() -> list[dict]:
            for m in load_model_registry().get("base", [])]
     out += [{"id": p["id"], "kind": "packed", "phase": model_phase(p["id"]),
              "note": f"{p.get('source_run')}/{p.get('source_checkpoint')}"}
-            for p in scan_packed_models()]
+            for p in scan_packed_models() if packed_available(p)]
     out += [{"id": rid, "kind": "run", "phase": run_phase(rid),
              "note": f"{method} / {config} / {status} / {len(ckpts)} ckpt", "ckpts": ckpts}
             for rid, method, status, config, ckpts in scan_trained_models()]

@@ -4,7 +4,8 @@
 
 seeds           = data/seeds/km_merged.jsonl
 model_name      = Qwen/Qwen2.5-1.5B-Instruct
-group_source    = model
+group_source    = auto
+tune_mode       = each
 gen_max_tokens  = 128
 judge           = classifier
 judge_device    = cpu
@@ -13,6 +14,7 @@ sign            = both
 
 rank_ratio      = 0.6
 tune_ratio      = 0.4
+shared_split    = false
 collapse_ratio  = 0.025
 
 t_max_ratio       = 0.6

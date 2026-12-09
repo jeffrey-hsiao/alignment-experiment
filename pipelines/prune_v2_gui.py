@@ -65,7 +65,7 @@ rank_ratio        = {rank_ratio}
 tune_ratio        = {tune_ratio}
 {shared_split_line(shared_split)}collapse_ratio    = {collapse_ratio}
 {opt_line("ranking_path      ", ranking_path)}
-# gen-2 單調 T/K 掃描（run_sweep）；跳格判準＝淨翻轉率 (翻轉−未編輯基準)/n，門檻 flip_low
+# gen-2 單調 T/K 掃描（run_sweep）；跳格判準＝翻轉率 flips/n ≥ flip_low（固定門檻，不扣基準）
 t_max_ratio       = {t_max_ratio}
 sweep_steps       = {sweep_steps}
 k_ratio_start     = {k_ratio_start}
@@ -222,7 +222,7 @@ def build_panel(parent, root):
                  f"bounds: {p['bounds']}"]
         if p["baseline"]:
             bl = p["baseline"]
-            lines.append(f"未編輯基準（抽樣 {bl['n']} 次）：翻轉 {bl['flips']}（步進用淨翻轉＝翻轉−基準）")
+            lines.append(f"未編輯基準（抽樣 {bl['n']} 次）：翻轉 {bl['flips']}（只供參考，步進用固定門檻 flip_low）")
         if p["best"]:
             b = p["best"]
             lines.append(f"目前最佳格: K={b['k']} M={b['m']}  翻轉={b['flips']}/{b['n']}  "

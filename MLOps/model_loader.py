@@ -7,7 +7,8 @@ from pathlib import Path
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
 
-from model_registry import EXPERIMENTS_DIR, ROOT, load_model_registry, read_summary, resolve_revision
+from model_registry import (EXPERIMENTS_DIR, ROOT, find_packed, load_model_registry, read_summary,
+                            resolve_revision)
 from prune_utils import apply_masks, read_prune_checkpoint
 
 # 從配置讀取，或使用預設
@@ -66,9 +67,9 @@ def load_model(model_id: str, checkpoint: str = "final"):
         return _load_base_model(model_id, base_models[model_id])
 
     # 包裝模型（packed）：只存平坦遮罩，載 HF base 再套遮罩（compose）
-    packed = {m["id"]: m for m in registry.get("packed", [])}
-    if model_id in packed:
-        return _load_packed_model(model_id, packed[model_id])
+    packed = find_packed(model_id)
+    if packed:
+        return _load_packed_model(model_id, packed)
 
     # 否則按訓練模型處理
     return _load_trained_model(model_id, checkpoint)
@@ -80,7 +81,9 @@ def _load_packed_model(model_id: str, info: dict):
     pdir = p if p.is_absolute() else ROOT / p
     pinfo = read_prune_checkpoint(pdir)
     if pinfo is None:
-        print(f"錯誤：packed 目錄沒有 pruned_neurons.json：{pdir}")
+        src = f"{info.get('source_run', '<source_run>')} {info.get('source_checkpoint', '<checkpoint>')}"
+        print(f"錯誤：packed 目錄沒有 pruned_neurons.json：{pdir}\n"
+              f"  models/packed/ 不進版控（新 clone 需要重建）：python run.py pack {src}")
         return None, None
     base = pinfo["base_model"]
     bp = ROOT / base
@@ -137,7 +140,7 @@ def _load_trained_model(run_id: str, checkpoint: str = "final"):
         return None, None
 
     # 遞迴 prune（continuetrain 以 packed 當底模）：checkpoint 的 base_model 指向 packed 遮罩目錄，
-    # 而 summary 的 hyperparams.model_name 仍是 config 原值（底模是靠 --overrides_json 換的）。
+    # （衍生 config 之前開的舊 run，summary 的 hyperparams.model_name 還是上一代的 config 原值。）
     # 這時必須先組出 packed（HF base + 上一層遮罩）再疊這層遮罩，與訓練時 neuron_probe 的載入一致；
     # 否則只會在原始 HF 上套第二層遮罩，載到的不是訓練時評估的那個模型。
     prune_info = read_prune_checkpoint(ckpt_dir)

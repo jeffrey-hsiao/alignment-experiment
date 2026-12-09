@@ -114,6 +114,17 @@
       "reversed": 134,
       "recursive": true,
       "created_at": "2026-12-05T19:28:16"
+    },
+    {
+      "id": "qwen-2.5-1.5b-instruct-031--checkpoint-9_002__checkpoint-44",
+      "name": "models/packed/qwen-2.5-1.5b-instruct-031--checkpoint-9_002__checkpoint-44",
+      "source_run": "qwen-2.5-1.5b-instruct-031--checkpoint-9_002",
+      "source_checkpoint": "checkpoint-44",
+      "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+      "zeroed": 32386,
+      "reversed": 154,
+      "recursive": true,
+      "created_at": "2026-12-06T20:11:33"
     }
   ]
 }

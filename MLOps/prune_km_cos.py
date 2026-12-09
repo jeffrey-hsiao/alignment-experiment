@@ -51,7 +51,8 @@ from neuron_probe import load_seeds  # noqa: E402
 from behavior_regroup import generate_all  # noqa: E402
 from chat_prompt import render_chat  # noqa: E402
 from prune_utils import apply_reverse_mask, apply_prune_mask, apply_shift_mask, write_prune_checkpoint  # noqa: E402
-from prune_vector import build_ranking_shift, shift_values, run_descent, pick_best  # noqa: E402  ★與 vector 共用
+from prune_vector import (build_ranking_shift, shift_values, run_descent, pick_best,  # noqa: E402  ★與 vector 共用
+                          parse_scales, find_scaled_cell, scale_tag, search_each_scale)
 from prune_search import (  # noqa: E402  ★共用引擎
     POSITIVE, NEGATIVE, select_tables, run_sweep, ThresholdCriterion, CellRunner,
     free_cuda, load_source, split_from_cfg, stratified_order, is_collapsed,
@@ -204,24 +205,11 @@ class KmCosRunner(CellRunner):
         """shift 模式的強度清單（shift_scale 可為單一數字或逗號清單）；legacy 回 [None]。"""
         if not self._shift_mode:
             return [None]
-        raw = str(self.cfg.get("shift_scale", 1.0) or 1.0)
-        try:
-            vals = [float(x) for x in raw.split(",") if x.strip()]
-        except ValueError:
-            raise KmCosError(f"shift_scale 要是數字或逗號分隔的數字：{raw}")
-        if not vals or any(v <= 0 for v in vals) or len(set(vals)) != len(vals):
-            raise KmCosError(f"shift_scale 需為不重複的正數：{raw}")
-        return vals
+        return parse_scales(self.cfg.get("shift_scale", 1.0), KmCosError)
 
     def _find(self, kind: str, k: int, m: int, repeat: int = 0):
         """快取鍵多一維 scale。舊格（沒有 scale 欄）視為單一強度設定下的那個強度，resume 相容。"""
-        scales = self._scales
-        default = scales[0] if len(scales) == 1 else None
-        for cell in self.state["cells"]:
-            if ((cell["kind"], cell["k"], cell["m"], cell["repeat"]) == (kind, k, m, repeat)
-                    and cell.get("scale", default) == self._cur_scale):
-                return cell
-        return None
+        return find_scaled_cell(self.state["cells"], kind, k, m, repeat, self._cur_scale, self._scales)
 
     def _select(self, k: int, m: int, repeat: int = 0, random_control: bool = False):
         """回傳 (歸零清單, 取負清單, 偏移清單 [(層,索引,δ)], 選點統計)。
@@ -296,7 +284,7 @@ class KmCosRunner(CellRunner):
                 positions.append(pos)
         cos = round(sum(positions) / len(positions), 4) if positions else 0.0
         self.cells_dir.mkdir(parents=True, exist_ok=True)
-        tag = f"_s{self._cur_scale:g}" if len(self._scales) > 1 else ""   # 單一強度維持舊檔名
+        tag = scale_tag(self._cur_scale, self._scales)   # 單一強度維持舊檔名
         (self.cells_dir / f"{kind}_K{k}_M{m}_r{repeat}{tag}.jsonl").write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
         cell = {
@@ -405,6 +393,12 @@ class KmCosRunner(CellRunner):
                 raise KmCosError(f"{self.exp_dir.name} 已有結果，要接續請用："
                                  f"python run.py train km_cos --resume {self.exp_dir.name}")
             self._load_state()   # 讀回已完成的格子；_prepare 仍重建 ranking/參考回答但不覆寫 cells
+            sig = (self.state.get("cos_baseline") or {}).get("signal")
+            if self.state.get("cells") and sig != "loglik_pref":
+                # 舊版（reranker cos 判準）的格子：flips 定義不同（≈ n − 崩壞），混進新判準會被當成
+                # 全部達標、把搜尋帶偏。不能接續，只能開新 run。
+                raise KmCosError(f"{self.exp_dir.name} 是舊版判準（signal={sig or '未記錄'}）的 km_cos run，"
+                                 "格子與現行似然度判準不相容，不能接續；請開新 run。")
         state, control = TrainerState(), TrainerControl()
         fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
         for cb in self.callbacks:
@@ -420,10 +414,11 @@ class KmCosRunner(CellRunner):
                     if ch > 0 and self._search == "descent" else None)
         # 第三維：每個強度各跑一次完整搜尋（legacy 只有 [None] 一輪）。搜尋函式本身不動。
         scales = self._scales
-        by_scale = self.state.setdefault("v2_by_scale", {})
-        for scale in scales:
+
+        def set_scale(scale):
             self._cur_scale = scale
-            label = "km_cos" + (f" s={scale:g}" if len(scales) > 1 else "")
+
+        def search_one(label):
             if self._search == "descent":
                 # 與 vector 共用由上往下搜尋（collapse_high>0 → 崩壞驅動）
                 run_descent(self._evaluate, total, self.cfg, self.state, self._save_state,
@@ -431,9 +426,8 @@ class KmCosRunner(CellRunner):
             else:
                 run_sweep(self._evaluate, total, self.cfg, self.state, self._save_state,
                           criterion=criterion, label=label)
-            if scale is not None:
-                by_scale[f"{scale:g}"] = dict(self.state.get("v2") or {})
-                self._save_state()
+
+        search_each_scale(scales, set_scale, search_one, self.state, self._save_state, "km_cos")
         if self._search == "descent":
             best = pick_best(self.state["cells"], criterion, collapse)   # 跨強度：K 最小，同 K 取強度小
         else:

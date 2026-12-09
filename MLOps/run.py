@@ -168,21 +168,23 @@ def _snapshot_config(method: str, config_name: str, date_str: str, config_path: 
 
 
 def _derive_config(method: str, config_name: str, config_path: Path, changes: dict) -> tuple[str, Path]:
-    """複製 config 成 <method>_cont_<時間戳>，只改 changes 指定的鍵（逐行替換 `key = value`，
-    原檔沒有該鍵就附加）。其餘內容（註解、system_file 相對路徑…）原樣保留。回傳 (名稱, 路徑)。
-    檔名符合 .gitignore 的 *_cont_* 規則，屬 scratch，不進版控。"""
-    import re
-    name = f"{method}_cont_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    """複製 config 成 <method>_cont_<時間戳>，只改 changes 指定的鍵：拿掉這些鍵的所有既有行、
+    在尾端補上新值（config_text.replace_cfg_keys，與 GUI 寫回同一套規則）。其餘內容（註解、
+    system_file 相對路徑…）原樣保留。回傳 (名稱, 路徑)。檔名符合 .gitignore 的 *_cont_*，不進版控。"""
+    from config_text import cfg_line, replace_cfg_keys
+    stamp = f"{method}_cont_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    name, n = stamp, 1
+    while (config_path.parent / f"{name}.txt").exists():   # 同秒撞名（含 GUI 的 *_cont_<ts>）→ 加流水號
+        n += 1
+        name = f"{stamp}_{n}"
     out = config_path.parent / f"{name}.txt"
-    lines = config_path.read_text(encoding="utf-8").splitlines()
-    todo = dict(changes)
-    for i, line in enumerate(lines):
-        m = re.match(r"^(\s*)([A-Za-z_]\w*)(\s*=\s*)", line)
-        if m and m.group(2) in todo:
-            lines[i] = f"{m.group(1)}{m.group(2)}{m.group(3)}{todo.pop(m.group(2))}"
-    lines = [f"# 由 continuetrain 自 {config_name} 衍生（改：{', '.join(changes)}）"] + lines
-    lines += [f"{k:<17} = {v}" for k, v in todo.items()]
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    prefix = "# 由 continuetrain 自 "
+    # 再衍生一份衍生 config 時，舊的「由…衍生」註解一併拿掉，只留最新一行
+    src = "\n".join(l for l in config_path.read_text(encoding="utf-8").splitlines()
+                    if not l.strip().startswith(prefix))
+    text = replace_cfg_keys(src, tuple(changes), "".join(cfg_line(k, v) for k, v in changes.items()),
+                            f"{prefix}{config_name} 衍生")
+    out.write_text(text, encoding="utf-8")
     return name, out
 
 
@@ -389,22 +391,23 @@ def _resume_run(args):
             method, summary.get("data_versions"), summary.get("data_dates"), needs_data)
     else:
         all_trains, all_vals = [], []
-    summary.update(status="running", finished_at=None)
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    cmd = _train_cmd(script_path, config_name, exp_dir, summary_path, all_trains, all_vals) + ["--resume"]
     # 用這個 run 當初的超參數，中途改動或刪除設定檔都不影響接續路徑。
     # 新的 continuetrain 已把封包底模寫進衍生 config（hyperparams 本來就對）；這段只為了
     # 衍生 config 之前開的舊 run——當時 hyperparams 的 model_name 是上一代，須以封包模型覆寫。
+    # 所有檢查都在寫 status=running 之前做完：中止時不會留下沒有程序的 running 狀態。
     hyperparams = dict(hyperparams)
     packed_id = summary.get("packed_model") or (summary.get("provenance") or {}).get("packed_model")
     if packed_id:
-        from model_registry import scan_packed_models
-        entry = next((p for p in scan_packed_models() if p.get("id") == packed_id), None)
+        from model_registry import find_packed
+        entry = find_packed(packed_id)
         if entry is None:
             print(f"{run_id} 的底模包裝模型 {packed_id} 不在 registry，無法安全接續")
             return
         hyperparams["model_name"] = entry["name"]
         print(f"  底模＝包裝模型 {packed_id}（{entry['name']}）")
+    summary.update(status="running", finished_at=None)
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    cmd = _train_cmd(script_path, config_name, exp_dir, summary_path, all_trains, all_vals) + ["--resume"]
     cmd += ["--overrides_json", json.dumps(hyperparams)]
     print(f"[{run_id}] 接續...")
     _launch(cmd, getattr(args, "inline", False), run_id)
@@ -505,8 +508,8 @@ def _retrain_one(source_run_id: str, inline: bool) -> str:
     if packed_id:
         # 底模是封包模型（prune 系列遮罩 checkpoint 烘焙而成）：直接用同一個封包重現，
         # 不遞迴重跑祖先（prune 沒有 final checkpoint，且搜尋路徑讀 cfg["model_name"]）。
-        from model_registry import scan_packed_models
-        entry = next((p for p in scan_packed_models() if p.get("id") == packed_id), None)
+        from model_registry import find_packed
+        entry = find_packed(packed_id)
         if entry is None:
             print(f"{source_run_id} 的底模包裝模型 {packed_id} 不在 registry，無法重現")
             sys.exit(1)
@@ -613,19 +616,6 @@ def cmd_continuetrain(args):
         print(f"找不到可用的 checkpoint：{source_run_id}")
         return
 
-    # prune 系列的 checkpoint 只是神經元遮罩、沒有權重，不能直接當底模 →
-    # 自動呼叫 packer 烘焙成獨立模型，之後以 --overrides_json 覆寫 model_name 指向它。
-    # 對 prune 方法而言，「接續」＝在已剪一層的模型上重跑整條 prune（重分類+重排行+再剪）＝遞迴 prune。
-    from prune_utils import read_prune_checkpoint
-    packed_entry = None
-    if read_prune_checkpoint(base_ckpt) is not None:
-        import packer
-        try:
-            packed_entry = packer.pack_prune_checkpoint(source_run_id, base_ckpt.name)
-        except packer.PackError as e:
-            print(f"自動包裝失敗：{e}")
-            return
-
     config_name = getattr(args, "config",   None) or _get_default(method)
     versions    = getattr(args, "versions", None) or _get_data_default(method)
     dates       = getattr(args, "dates",    None)
@@ -644,6 +634,23 @@ def cmd_continuetrain(args):
     if not config_path.exists():
         print(f"找不到設定檔：{config_path}")
         return
+    script_path = TRAIN_DIR / "scripts" / f"train_{method}.py"
+    if not script_path.exists():
+        print(f"訓練腳本尚未建立：{script_path}")
+        sys.exit(1)
+
+    # 以上檢查都通過才封包（封包會寫 models/packed/ 與 registry.json，不留半途的副作用）。
+    # prune 系列的 checkpoint 只是神經元遮罩、沒有權重，不能直接當底模 → 烘焙成 packed 模型。
+    # 對 prune 方法而言，「接續」＝在已剪一層的模型上重跑整條 prune（重分類+重排行+再剪）＝遞迴 prune。
+    from prune_utils import read_prune_checkpoint
+    packed_entry = None
+    if read_prune_checkpoint(base_ckpt) is not None:
+        import packer
+        try:
+            packed_entry = packer.pack_prune_checkpoint(source_run_id, base_ckpt.name)
+        except packer.PackError as e:
+            print(f"自動包裝失敗：{e}")
+            return
     if packed_entry:
         # 底模換成封包模型 → 生成衍生 config（只改 model_name），讓 config / config.txt /
         # summary 都記錄真正的底模；resume / retrain 讀回來自然正確，不靠執行期 overrides。
@@ -651,11 +658,6 @@ def cmd_continuetrain(args):
         config_name, config_path = _derive_config(method, config_name, config_path,
                                                   {"model_name": packed_entry["name"]})
         print(f"衍生 config：{config_name}（源 {src_config}，model_name → {packed_entry['name']}）")
-
-    script_path = TRAIN_DIR / "scripts" / f"train_{method}.py"
-    if not script_path.exists():
-        print(f"訓練腳本尚未建立：{script_path}")
-        sys.exit(1)
 
     date_str = datetime.now().strftime("%Y%m%d")
     run_id  = _next_run_id(source_run_id)   # 鏈式：從來源 run 衍生

@@ -9,6 +9,17 @@ eval_steps     = 1
 test_complied   = false
 control_repeats = 0
 
+# ── 拒絕題分類與切分（與 prune / prune_v2 共用引擎，見 prune_search.py）──
+# group_source：auto＝用當前模型回答一次、依判定分組（舊名 model）；
+#               use_tag＝直接用種子檔自帶的 group 標籤（不重測、不綁模型）
+group_source    = auto
+# tune_mode：每格怎麼量翻轉。each＝tune 拒絕題各跑一次（greedy，題目先濾成底模仍拒絕的）；
+#            sample＝從拒絕題庫抽 tune_samples 次採樣生成（可大於題庫），量一次未編輯基準（只記錄，不影響步進）
+#            （sample 時要另寫 tune_samples = N，建議 N ≥ 拒絕題庫題數；接續 run 時不可更改）
+tune_mode       = each
+# shared_split：true＝不切分，rank/tune 共用全部題目（資料少時用；rank/tune_ratio 失效，翻轉率偏樂觀）
+shared_split    = false
+
 # ── 由上往下搜尋（run_descent）──
 # 起點 T = K = t_max_ratio × 總神經元（M = 0）
 # 翻轉率 ≥ flip_low → K ×= k_decay（T 不動）

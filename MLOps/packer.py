@@ -29,7 +29,8 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from model_registry import EXPERIMENTS_DIR, REGISTRY_PATH, ROOT, best_checkpoint, read_summary
+from model_registry import (EXPERIMENTS_DIR, REGISTRY_PATH, ROOT, best_checkpoint,  # noqa: F401
+                            find_packed, load_model_registry, read_summary)
 from prune_utils import read_prune_checkpoint, write_prune_checkpoint
 
 PACKED_DIR = ROOT / "models" / "packed"
@@ -58,30 +59,17 @@ def packed_id_for(run_id: str, checkpoint: str) -> str:
     return f"{run_id}__{checkpoint}"
 
 
-def _load_registry() -> dict:
-    if not REGISTRY_PATH.exists():
-        return {}
-    return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-
-
 def _save_registry(reg: dict) -> None:
     REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
     REGISTRY_PATH.write_text(json.dumps(reg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _register(entry: dict) -> None:
-    reg = _load_registry()
+    reg = load_model_registry()
     packed = [e for e in reg.get("packed", []) if e.get("id") != entry["id"]]
     packed.append(entry)
     reg["packed"] = packed
     _save_registry(reg)
-
-
-def find_packed(packed_id: str) -> dict | None:
-    for e in _load_registry().get("packed", []):
-        if e.get("id") == packed_id:
-            return e
-    return None
 
 
 def _parent_mask(base_ref: str) -> tuple[str, set, set, dict]:

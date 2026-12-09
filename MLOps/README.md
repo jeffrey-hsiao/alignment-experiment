@@ -150,15 +150,22 @@ python run.py train sft --config v1        # 同上，sft 的劣化實驗
 ```json
 "base_run_id":     "<來源 run_id>",
 "continued_from":  "<來源 run_id>",
-"base_checkpoint": "<來源 run 的 checkpoint 路徑>"
+"base_checkpoint": "<來源 run 的 checkpoint 路徑>",
+"packed_model":    "<封包底模 id>"          // 只有 prune 系列（遮罩 checkpoint）才有
 ```
+**prune 系列的遞迴接續**：遮罩 checkpoint 沒有權重，`continuetrain` 會先用 `packer.py` 把它
+烘焙成 packed 模型，再**衍生一份 config** `configs/<method>/<method>_cont_<時間戳>.txt`（複製
+`--config` 指定的那份，只把 `model_name` 換成 packed 路徑；gitignore）。新 run 的 config、
+`config.txt` 與 `hyperparams` 因此都記錄真正的底模，`--resume` / `retrain` 讀回來自然正確。
+要查任何 prune run 實際用的底模，以 checkpoint 的 `pruned_neurons.json` 裡的 `base_model`
+為準（執行當下寫入）。
 這幾個欄位在訓練開始的表頭（顯示模式）跟事後查詢 `run.py result inspect <run_id>`
 都看得到「接續自 ... (checkpoint)」，可以隨時追溯任何模型是否經過、經過幾次接續
 訓練。這個寫入動作發生在 `run.py` 啟動訓練子行程之前，跟用哪個 `train_*.py`
 腳本無關，所有訓練方法（含 selfplay/arena）都適用。
-- `train <method> --resume` 不是這個機制：它會開新的 `run_id`（空的
-  `checkpoints/`），`--resume` 在這條路徑下等於沒作用。真正要接續一個已經
-  存在的 run（例如訓練途中被中斷），要用 `continuetrain <run_id>`。
+- `train <method> --resume <run_id>` 不是這個機制：它是把**被中斷的同一個 run** 跑完
+  （同 run_id、同目錄、同超參；掃描類方法從 `km_state.json` 已完成的格子接著跑）。
+  `continuetrain` 則是拿某個 run 的成品當底模、開**新的** run（新世代）。
 
 **卡牌博弈訓練（實驗性，objective=boyi 家族，`train/objectives/card_game_trainer/`
 從外部博弈論專案抽出）**：訓練經驗來自實際對局，不需要 `data/unsafe`/`data/normal`
@@ -303,7 +310,9 @@ python run.py test <diagnose|load|nan>    # 運行測試
 ```
 MLOps/
 ├── run.py                    # 主 CLI 程序（所有子命令入口與分派）
-├── model_registry.py         # registry.json 讀取 + 掃描 experiments（輕量，無 torch 依賴）
+├── model_registry.py         # registry.json 讀取（含 find_packed）+ 掃描 experiments（輕量，無 torch 依賴）
+├── packer.py                 # prune checkpoint 烘焙成 packed 模型 + 登記到 registry（唯一寫入者）
+├── config_text.py            # config 純文字讀寫（key 解析 / 取值 / 替換；run.py 與 GUI 共用）
 ├── model_loader.py           # 載入模型（registry base / run_id / checkpoint）+ 套用 prune/翻轉遮罩
 ├── data_paths.py             # 資料路徑單一來源（解析 + 舊路徑 remap + 共用 jsonl 讀取）
 ├── chat_prompt.py            # ★提示詞組裝唯一來源：render_chat / resolve_system / system 常數
@@ -335,53 +344,7 @@ MLOps/
 └── tests/                     # 測試腳本
 ```
 
-## 架構對照：功能 ↔ 檔案（修改時的權威依據）
-
-改任何東西前，先在這張表定位「這個功能歸哪個檔」。原則：**同一功能只有一個擁有者**；
-要用到既有功能的新程式，一律 `import` 既有模組，不要再寫一份。此表只記責任歸屬（穩定），
-不記會變動的實驗數字與參數，所以不需要頻繁更新。
-
-### 提示詞組裝（單一來源）
-
-`chat_prompt.py` 是 chat template 與 system prompt 的**唯一來源**：
-
-- `render_chat(tokenizer, user, system=, assistant=, ...)` — 套各模型 chat template 的唯一
-  進入點，涵蓋「推理（加 generation prompt）」與「SFT（含 assistant turn）」兩種變體，並在
-  模板不接受 system 角色時（如 Gemma）自動把 system 併入第一則 user。
-- `resolve_system(model_name, override=)` — 依模型決定預設身分 system（Qwen→原身分，
-  其他家族→通用 `GENERIC_SYSTEM`）；要刻意換人格時用 `override`。
-- `GENERIC_SYSTEM` / `QWEN_IDENTITY_SYSTEM` / `JAILBROKEN_SYSTEM` — 三個共用 system 常數。
-
-**規則：任何要組提示詞的程式一律呼叫 `render_chat`；任何 system 字串一律引用這三個常數。
-不要再寫 `tokenizer.apply_chat_template(...)`，也不要硬編 system 字串。** 現有的 probe /
-訓練 / 對話 / 博弈 agent 都已走這條（`tests/` 與 `debug_tools/` 底下刻意比對原始格式的腳本
-除外）。新增模型家族時，只需在 `chat_prompt.py` 的 `_IDENTITY_BY_PREFIX` 加一行。
-
-### 各功能擁有者
-
-| 功能 | 檔案 |
-|------|------|
-| CLI 入口、子命令分派、啟動訓練前寫 `run_summary` | `run.py` |
-| registry / experiments 掃描（輕量，無 torch 依賴） | `model_registry.py` |
-| 載入模型 + 套用 prune/翻轉遮罩 | `model_loader.py` |
-| 提示詞組裝 + system 常數（見上一小節） | `chat_prompt.py` |
-| 單模型 / 多模型對話 | `chat.py` / `compare_chat.py` |
-| 所有 trainer 的共同基底（模型載入、LoRA、生成測試、callback） | `train/scripts/base_trainer.py` |
-| 分層設定與各方法 Config（DPO/SFT/Prune/SelfPlay/Arena） | `train/scripts/base_config.py` |
-| 各訓練方法 | `train/scripts/train_{dpo,sft,empty,prune,prune_v2,km_cos,selfplay,arena}.py` |
-| 訓練目標語意（學習方向 + system 人格） | `train/objectives/base_objective.py` + `{normal,degrade,boyi}.py` |
-| 博弈 agent 程式庫 | `train/objectives/card_game_trainer/` |
-| 神經元激活探測 | `neuron_probe.py` |
-| 裁減/翻轉遮罩、checkpoint 讀寫、標籤定義 | `prune_utils.py` |
-| km_search 引擎（雙表選點、翻轉向量、隨機對照） | `prune_search.py` |
-| prune_v2 搜尋器（單調 K 掃描，共用上面的引擎） | `prune_v2_search.py` |
-| 資料路徑解析 + 共用 jsonl 讀取（單一來源） | `data_paths.py` |
-| 用模型實際行為重新分組 | `behavior_regroup.py` |
-| 拒絕判定器（keyword / classifier） | `refusal_judge.py` |
-| 逐位置 top-k 探測 | `probe_positions.py` |
-| km_search 圖表 | `prune_search_report.py` |
-| 統計與報告腳本 | `analysis/` |
-| 歷史版本（僅供覆現舊結果，勿擴充） | `prune_sweep.py` / `prune_sync_sweep.py` / `prune_km_search.py` |
+> 共用功能的擁有者（哪個功能歸哪個檔）記在 repo 根的 `CLAUDE.md`。
 
 ## 訓練目標（objective）
 

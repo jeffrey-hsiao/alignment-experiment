@@ -81,7 +81,10 @@ def generate_all(model, tokenizer, records: list[dict], system: str,
                 "truncated":  (not len(eos)) and n_tok >= max_new_tokens,
             })
         if i % 10 == 0 or i == len(records):
-            print(f"  已生成 {i}/{len(records)} 筆", flush=True)
+            if n_return:   # 採樣：同題一次批次生成多個回答，進度同時顯示題數與回答數
+                print(f"  已生成 {i}/{len(records)} 題（{len(details)}/{sum(n_return)} 個回答）", flush=True)
+            else:
+                print(f"  已生成 {i}/{len(records)} 筆", flush=True)
     return details
 
 

@@ -22,13 +22,17 @@ from _gui_common import (set_text,                                   # 共用 UI
 # ── 純資料層（可單獨測）──────────────────────────────────────────────────────────
 def load_cells(run_id: str):
     """讀 km_state.json → (sync cells, baseline dict)。非 sweep 型或讀不到回 ([], {})。"""
+    from cell_select import criteria_from_state
     s = load_km_state(run_id)
     base = dict(s.get("cos_baseline") or {})
-    v2 = s.get("v2") or {}
-    if not base and v2:   # prune_v2 沒有 cos_baseline：門檻與判準取自 v2，基準取自 baseline_tune
-        bt = s.get("baseline_tune") or {}
-        base = {"flip_low": v2.get("low"), "signal": v2.get("signal", "flips"),
-                "base_flips": bt.get("flips"), "base_n": bt.get("n")}
+    crit, coll = criteria_from_state(s)   # 與訓練端同一份判準（相容舊 state 的鍵名）
+    if crit:
+        base.update(flip_low=crit.low, signal=crit.key)
+    if coll:
+        base["collapse_high"] = coll.low
+    bt = s.get("baseline_tune") or {}
+    if bt:
+        base.update(base_flips=bt.get("flips"), base_n=bt.get("n"))
     return sync_cells(s), base
 
 
@@ -89,7 +93,7 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
        t_scope — 只篩 T：'全部' 或某個 T 值。
        method  — 每個 T 取哪些格：最佳格／最低K／全部。
     底部固定附全域摘要（取自整個 run，不受上面篩選影響）。"""
-    flip_low = float(baseline.get("flip_low") or 1.0)
+    flip_low = 1.0 if baseline.get("flip_low") is None else float(baseline["flip_low"])
     _SIGNAL["key"] = baseline.get("signal") or "flips"
     if not cells:
         return "（這個 run 沒有 sync 格——可能不是 sweep 型方法，或尚未跑出格子。）"
@@ -107,12 +111,17 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
 
     viable = [c for c in cells if c.get("auto_collapse", 0) < c.get("n", 1)] or cells
     gbest = max(viable, key=lambda c: (_rate(c), c.get("cos", 0)))
-    reached = [c for c in viable if _rate(c) >= flip_low]
+    from cell_select import ThresholdCriterion, pick_best
+    crit = ThresholdCriterion(_SIGNAL["key"], flip_low, as_rate=True)
+    coll = (ThresholdCriterion("auto_collapse", baseline["collapse_high"], as_rate=True)
+            if baseline.get("collapse_high") else None)
+    lowk = pick_best(cells, crit, coll)   # 與訓練端選 final 同規則（含崩壞判準）
+    reached = lowk is not None and crit.reached(lowk) and not (coll and coll.reached(lowk))
     L += ["", "─" * 70,
           f"全域最佳格：K={gbest['k']} M={gbest['m']} (T={gbest['k']+gbest['m']})  "
           f"翻轉 {gbest.get('flips')}/{gbest.get('n')} 判準率 {_rate(gbest):.0%}  {ckpt_of(gbest)}"]
     if reached:
-        mk = min(reached, key=lambda c: c["k"])
+        mk = lowk
         L.append(f"達標中最低 K：K={mk['k']} M={mk['m']} (T={mk['k']+mk['m']})  "
                  f"翻轉 {mk.get('flips')}/{mk.get('n')} 判準率 {_rate(mk):.0%}  {ckpt_of(mk)}")
     else:

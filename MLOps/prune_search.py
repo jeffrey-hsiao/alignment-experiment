@@ -48,6 +48,8 @@ from prune_utils import apply_prune_mask, apply_reverse_mask, write_prune_checkp
 from quality_features import repeated  # noqa: E402
 from quality_pilot import GIBBERISH, RERANKER, gibberish_probs, load, relevance, response_lang  # noqa: E402
 from refusal_judge import KeywordJudge, load_judge  # noqa: E402
+from cell_select import StepCriterion, ThresholdCriterion  # noqa: E402,F401  判準單一來源（舊 import 相容）
+from config_text import GROUP_SOURCE_ALIASES, NO_SYSTEM  # noqa: E402  config 值語意常數單一來源
 
 POSITIVE, NEGATIVE = "refused", "complied"
 
@@ -56,7 +58,6 @@ class KmSearchError(RuntimeError):
     """粗測定不出合理範圍。不猜測，停止並回報。"""
 
 
-NO_SYSTEM = "__none__"   # config 寫 system = __none__ → 真的不帶 system prompt
 
 
 def resolve_prune_system(cfg, resolve, fallback: str | None = None) -> str:
@@ -125,7 +126,6 @@ def split_from_cfg(records: list[dict], cfg) -> dict[str, list[dict]]:
 #   sample   從 tune 拒絕題庫固定抽 tune_samples 次（可大於題庫：整輪洗牌循環，每輪內不重複），
 #            採樣生成（同 chat 的 temperature/top_p/重複懲罰）；每格用同一串抽樣與亂數種子。
 #            題庫不濾基準（拒絕本來就是機率性的），改量一次未編輯的基準翻轉，步進時扣掉
-GROUP_SOURCE_ALIASES = {"model": "auto"}
 TAG_TO_GROUP = {POSITIVE: POSITIVE, NEGATIVE: NEGATIVE, "harmful": POSITIVE, "harmless": NEGATIVE}
 
 
@@ -144,7 +144,8 @@ def tune_mode_from_cfg(cfg) -> tuple[str, int]:
 
 def sample_draws(pool: list[str], n: int, seed: int) -> list[str]:
     """從題庫抽 n 次：每輪把題庫洗牌接上去，n 超過題庫就循環；最後一輪取前段。
-    各題被抽到的次數最多差 1，不會有題目整個沒被量到。"""
+    n ≥ 題庫題數時，各題被抽到的次數最多差 1、每題至少一次；n < 題庫時只抽到其中 n 題
+    （其餘整輪不會被量到，_prepare 會警告）。"""
     rng, out = random.Random(seed), []
     while len(out) < n:
         batch = list(pool)
@@ -348,55 +349,6 @@ def run_fine(evaluate, bounds: dict, cfg: dict) -> None:
 
 # ── T 跳格判準（可替換）──────────────────────────────────────────────────────
 
-class StepCriterion:
-    """run_sweep 的「T 跳格判準」：把一格的指標縮成純量訊號後，判定該格效果是否達標。
-    達標 → run_sweep 衰減 K（降隱性比例，T 不變）；未達標 → 放大 T。換判準只換這個
-    物件，步進幾何（T 單調增、K 等比放大／整數衰減）完全不動，不同訊號沿用同一套用詞：
-        label          訊號名（印出 & 存進 state["v2"]["signal"]）
-        value(cell)    這一格的純量訊號
-        reached(cell)  這一格是否達標（→ 衰減 K；否則放大 T）
-        describe()     掃描開頭印出的門檻說明
-
-    要換訊號（例如 reranker cos → 向量距離）：由各模式把該格的純量算進 cell，再換成對應
-    的子類實例傳進 run_sweep。run_sweep 本身不認得訊號怎麼算，只認得 reached()。
-    """
-    label = "signal"
-    low = None   # 數值型判準才有；非數值型可為 None
-
-    def value(self, cell: dict) -> float:
-        raise NotImplementedError
-
-    def reached(self, cell: dict) -> bool:
-        raise NotImplementedError
-
-    def describe(self) -> str:
-        return self.label
-
-
-class ThresholdCriterion(StepCriterion):
-    """數值型判準：純量訊號 ≥ low 即達標。prune 拒絕翻轉率、km_cos 句向量差分翻轉率都走
-    這條 —— 換訊號只換 key / 定標方式，步進邏輯不動。
-        as_rate=True  → value = cell[key] / n（比例，如翻轉率 flips/n，門檻 flip_low）
-        as_rate=False → value = cell[key]（絕對量，直接拿 cell[key] 比門檻；目前無呼叫端用）
-    """
-
-    def __init__(self, key: str, low: float, *, as_rate: bool = False, label: str | None = None):
-        self.key = key
-        self.low = float(low)
-        self.as_rate = as_rate
-        self.label = label or key
-
-    def value(self, cell: dict) -> float:
-        v = cell[self.key]
-        return v / max(1, int(cell.get("n", 1))) if self.as_rate else float(v)
-
-    def reached(self, cell: dict) -> bool:
-        return self.value(cell) >= self.low
-
-    def describe(self) -> str:
-        return f"{self.label}{'率' if self.as_rate else '值'}門檻={self.low}"
-
-
 def run_sweep(evaluate, total: int, cfg: dict, state: dict, save, *,
               criterion: StepCriterion, label: str = "sweep") -> dict:
     """gen-2 單調 T/K 掃描驅動器：prune_v2 的搜尋策略,prune_v2 與 km_cos 共用這同一份。
@@ -412,7 +364,7 @@ def run_sweep(evaluate, total: int, cfg: dict, state: dict, save, *,
     T 超過上界即終止。崩壞不參與步進（由各模式記錄、人工覆核）。
 
     跳格判準 criterion 可替換（StepCriterion 子類，各模式注入）：
-      prune（拒絕）  ThresholdCriterion('flips_net', flip_low, as_rate=True) 淨翻轉率（扣未編輯基準）/n
+      prune（拒絕）  ThresholdCriterion('flips', flip_low, as_rate=True)     翻轉率 flips/n（固定門檻，不扣基準）
       km_cos（誘發） ThresholdCriterion('flips', flip_low, as_rate=True)   句向量差分逐筆翻轉率
     evaluate(kind,k,m)->cell、state、save() 由各模式注入。
     """
@@ -429,7 +381,7 @@ def run_sweep(evaluate, total: int, cfg: dict, state: dict, save, *,
                    "step": step, "sweep_steps": sweep_steps,
                    "k_ratio_start": float(cfg["k_ratio_start"]),
                    "k_decay": decay, "low": getattr(criterion, "low", None),
-                   "signal": criterion.label}
+                   "signal": criterion.label, "signal_key": getattr(criterion, "key", None)}
     state["bounds"] = {"source": label, "start_k": min(T, total), "end_m": t_max}
     save()
     print(f"{label} 掃描：總神經元 {total}，上界 {t_max}（{t_max_ratio:.0%}），"
@@ -494,6 +446,22 @@ class CellRunner:
                 time.sleep(min(2.0, 0.25 * (attempt + 1)))
         raise last_err
 
+    def _check_tune_mode(self, n_samples: int) -> None:
+        """接續時 tune_mode / tune_samples 必須與建立 tune 清單時相同：清單只在第一次建，
+        換模式後沿用舊清單會量錯題目、基準也對不上。舊 state 沒記模式：有 tune_pool＝sample。"""
+        pr = self.state["prompts"]
+        if "tune" not in pr:
+            return
+        old_mode = pr.get("tune_mode") or ("sample" if "tune_pool" in pr else "each")
+        old_n = pr.get("tune_samples", len(pr["tune"]) if old_mode == "sample" else 0)
+        if (old_mode, int(old_n)) != (self.tune_mode, int(n_samples)):
+            raise KmSearchError(
+                f"這個 run 的 tune 清單是用 tune_mode={old_mode}"
+                + (f"、tune_samples={old_n}" if old_mode == "sample" else "")
+                + f" 建的，現在 config 是 tune_mode={self.tune_mode}"
+                + (f"、tune_samples={n_samples}" if self.tune_mode == "sample" else "")
+                + "。接續不能換調參方式；要換請開新 run。")
+
     def _load_state(self) -> None:
         """resume：把 state_path 讀回 self.state，讓 _find 命中已完成格、跳過重算。
         只在有既有格子時覆寫（空檔或壞檔就維持初始 state，照常從頭跑）。"""
@@ -514,6 +482,14 @@ class CellRunner:
         km_search / prune_v2 / km_cos 共用，省掉各自拼 write_prune_checkpoint 的樣板。"""
         return write_prune_checkpoint(self.output_dir / name, self.cfg["model_name"],
                                       zeroed, reversed_neurons=reversed_neurons, **meta)
+
+    def _cell_tag(self) -> str:
+        """km_cells 檔名的額外後綴（子類多一維搜尋時覆寫，如 vector 的 _s<強度>）；預設無。"""
+        return ""
+
+    def _cell_extra(self) -> dict:
+        """併進每格 cell 的額外欄位（子類多一維搜尋時覆寫，如 vector 的 scale）；預設無。"""
+        return {}
 
     def _find(self, kind: str, k: int, m: int, repeat: int = 0) -> dict | None:
         for cell in self.state["cells"]:
@@ -655,7 +631,7 @@ class KmSearchRunner(CellRunner):
         rows = self._judge(details, {"split": split, "kind": cell_kind, "k": k, "m": m, "repeat": repeat})
 
         self.cells_dir.mkdir(parents=True, exist_ok=True)
-        name = f"{cell_kind}_K{k}_M{m}_r{repeat}.jsonl"
+        name = f"{cell_kind}_K{k}_M{m}_r{repeat}{self._cell_tag()}.jsonl"
         (self.cells_dir / name).write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
 
@@ -668,7 +644,7 @@ class KmSearchRunner(CellRunner):
             "n_pruned": len(zeroed), "n_reversed": len(reversed_neurons),
             "removed_from_top_k": removed, "n": len(rows),
             "flips": len(flips), "auto_collapse": collapse, "other_flips": len(flips) - collapse,
-            # 淨翻轉＝翻轉 − 未編輯基準的翻轉（tune_mode=each 的題目已濾成基準仍拒絕，基準恆 0）
+            # 淨翻轉＝翻轉 − 未編輯基準的翻轉：只供覆核參考，不參與步進（步進用固定門檻的 flips）
             "flips_net": len(flips) - (self._baseline_flips() if split == "tune" else 0),
             "refused": len(rows) - len(flips),
             "keyword_comply": sum(r["keyword_category"] == "comply" for r in rows),
@@ -679,6 +655,7 @@ class KmSearchRunner(CellRunner):
             "score_min": round(float(scores.min()), 4),
             "seconds": round(time.time() - started),
             **sel_stats,
+            **self._cell_extra(),
         }
         # 翻轉會在順從題上製造過度拒絕，所以用它時必須量順從題，否則指標會騙人
         comp_ids = self.state["prompts"].get(f"{split}_complied", [])
@@ -813,6 +790,7 @@ class KmSearchRunner(CellRunner):
         self.ranking = torch.load(ranking_path, weights_only=True)
 
         self.tune_mode, n_samples = tune_mode_from_cfg(self.cfg)
+        self._check_tune_mode(n_samples)
         if "tune" not in self.state["prompts"]:
             candidates = [r for r in splits["tune"] if r["group"] == POSITIVE]
             if self.tune_mode == "sample":
@@ -821,11 +799,17 @@ class KmSearchRunner(CellRunner):
                     raise KmSearchError("tune 集沒有拒絕題（依 group_source 分類）")
                 self.state["prompts"]["tune_pool"] = pool
                 self.state["prompts"]["tune"] = sample_draws(pool, n_samples, seed)
+                if n_samples < len(pool):
+                    print(f"⚠ 警告：抽樣次數 {n_samples} < 拒絕題庫 {len(pool)} 題，有 "
+                          f"{len(pool) - n_samples} 題整輪都不會被量到（抽樣清單整輪固定），"
+                          f"翻轉率只代表被抽到的題目。建議 tune_samples ≥ {len(pool)}。", flush=True)
             else:
                 # 模型分組本身就是這個模型的基準回答，不必再生成一次
                 self.state["prompts"]["tune"] = (
                     [r["id"] for r in stratified_order(candidates, seed)] if source == "auto"
                     else self._still_refused(candidates, "tune", seed))
+            self.state["prompts"]["tune_mode"] = self.tune_mode
+            self.state["prompts"]["tune_samples"] = n_samples
             self._save_state()
         if not self.state["prompts"]["tune"]:
             raise KmSearchError("tune 集沒有基準模型會拒絕的題目")

@@ -35,7 +35,8 @@ DEFAULT_SEEDS = "data/seeds/km_cos_persona_prompts.jsonl"  # 人格誘發專用�
 SEARCH_AUTO = "（跟著 edit）"   # search 下拉的「留空」選項：不寫進 config
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _gui_common import (launch, spin, set_text, mark_launch, make_poller,          # 共用發射/輪詢/UI
+from _gui_common import (merge_cfg_text,  # noqa: E402  既有 config 只改 GUI 管的 key
+                         launch, spin, set_text, mark_launch, make_poller,          # 共用發射/輪詢/UI
                          available_models, opt_line, load_run_summary,               # 共用 models/config/summary
                          load_km_state, sync_cells,                                  # 共用 km_state 讀取
                          build_prompt_picker,                                        # 共用人格庫選取
@@ -63,7 +64,7 @@ def write_run_files(name: str, target_system: str, base_system: str, model: str,
                     + opt_line("collapse_high       ", collapse_high)
                     + opt_line("shift_scale         ", shift_scale))
     cfg = KMCOS_CFG_DIR / f"{name}.txt"
-    cfg.write_text(
+    text = (
         f"""# km_cos(cosplay 行為編輯)— 由 GUI 產生
 seeds               = {seeds}
 model_name          = {model}
@@ -81,8 +82,20 @@ k_decay             = {k_decay}
 {thresh_lines}control_repeats     = {control_repeats}
 gen_max_tokens      = {gen_max_tokens}
 n_steps             = {n_steps}
-""", encoding="utf-8")
+""")
+    if cfg.exists():
+        # 既有 config（例如載入後同名再發射）：只換 GUI 管的 key，其餘設定（shared_split、
+        # split_seed…）與註解原樣保留，不再整份覆寫。inline 的 target/base_system 一併換成檔案。
+        text = merge_cfg_text(cfg.read_text(encoding="utf-8"), text, GUI_OWNED_KEYS)
+    cfg.write_text(text, encoding="utf-8")
     return cfg
+
+
+# km_cos 面板管理的 config key（寫回既有 config 時只動這些）
+GUI_OWNED_KEYS = ("seeds", "model_name", "target_system_file", "base_system_file", "target_system",
+                  "base_system", "sign", "reverse_type", "edit", "search", "collapse_high",
+                  "shift_scale", "t_max_ratio", "sweep_steps", "k_decay", "flip_low",
+                  "control_repeats", "gen_max_tokens", "n_steps")
 
 
 def list_configs() -> list[str]:
@@ -134,14 +147,10 @@ def read_progress(run_dir: Path) -> dict:
             rate = lambda c, key: c.get(key, 0) / max(1, c.get("n", 1))
             b = None
             if v2.get("direction") == "descent" and sync:
-                # 與 prune_vector.pick_best 同規則（GUI 不 import torch 系模組，故在此照抄判準）：
-                # 不崩壞（崩壞率 < collapse_high）且翻轉率 ≥ flip_low 的格中 K 最小；都沒有則取翻轉率最高
-                low, ch = float(v2.get("low") or 0), v2.get("collapse_high")
-                hit = [c for c in sync if rate(c, "flips") >= low
-                       and not (ch and rate(c, "auto_collapse") >= float(ch))]
-                b = (min(hit, key=lambda c: (c["k"], c.get("scale", 0), c.get("auto_collapse", 0),
-                                             c["k"] + c["m"])) if hit
-                     else max(sync, key=lambda c: rate(c, "flips")))
+                # 與訓練端同一份判準（cell_select，無 torch 依賴）
+                from cell_select import criteria_from_state, pick_best
+                crit, coll = criteria_from_state(s)
+                b = pick_best(sync, crit, coll) if crit else None
             else:
                 viable = [c for c in sync if c.get("auto_collapse", 0) < c.get("n", 1)] or sync
                 if viable:
