@@ -32,7 +32,6 @@ vector：prune_v2 的「激活偏移」版（解除對齊），同時提供 km_c
 （KmSearchRunner._prepare 內部呼叫 prune_search.build_ranking，這裡在 _prepare 期間把它暫時
 換成 build_ranking_shift——輸出格式相同、多兩欄平均激活——結束即還原，不改 prune_search。）
 """
-import json
 from contextlib import contextmanager
 
 import torch
@@ -270,23 +269,7 @@ class VectorRunner(PruneV2Runner):
             raise KmSearchError("ranking 沒有平均激活：vector 需要重新排序（不要用 prune_v2 的 ranking_path）")
 
     def train(self, resume_from_checkpoint=False):
-        import types
-
-        from transformers import TrainerControl, TrainerState
-
-        if self.state_path.exists():
-            if not resume_from_checkpoint:
-                raise KmSearchError(f"{self.exp_dir.name} 已有結果，要接續請用："
-                                    f"python run.py train vector --resume {self.exp_dir.name}")
-            self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            print(f"接續：已完成 {len(self.state['cells'])} 格", flush=True)
-
-        state, control = TrainerState(), TrainerControl()
-        self.tracker = (state, control)
-        fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
-        for cb in self.callbacks:
-            cb.on_train_begin(fake_args, state, control)
-
+        fake_args = self._begin_train(resume_from_checkpoint, "vector")
         scales = self._scales   # 先驗證 shift_scale，格式錯就別浪費排序時間
         self._prepare()
         # 固定門檻：翻轉率 flips/n ≥ flip_low（不扣未編輯基準；改門檻＝改 config）
@@ -319,6 +302,5 @@ class VectorRunner(PruneV2Runner):
             self._write_checkpoint("final", shifted, [], phase="final", k=best["k"], m=best["m"],
                                    **({"scale": self._cur_scale} if "scale" in best else {}))
 
-        for cb in self.callbacks:
-            cb.on_train_end(fake_args, state, control)
+        self._end_train(fake_args)
         self._print_summary()

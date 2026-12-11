@@ -1,0 +1,41 @@
+# vector_v3 方法默認值（vector 的偏移編輯 + 單調支配/趨勢 GP/LSE 搜尋；見 base_config.VectorV3Config、
+# lse_search.py、prune_v3_search.py）。全域 configs/default.txt 會覆蓋 Python DEFAULTS
+# （objective=degrade 等），所以關鍵值在這裡明寫一次（與 vector/default.txt 同理）。
+
+objective      = normal
+save_steps     = 1
+eval_steps     = 1
+
+test_complied   = false
+control_repeats = 0
+
+# ── 拒絕題分類與切分：與 vector 相同（見 vector/default.txt 的說明）──
+group_source    = auto
+tune_mode       = each
+shared_split    = false
+
+# ── 安全帶（兩個門檻都用原始比例，不扣未編輯基準）──
+flip_low        = 0.6
+collapse_high   = 0.15
+
+# ── 候選網格（K 對數、M 線性含 0、s 取清單；K+M ≤ t_max_ratio×總神經元）──
+k_min_ratio     = 0.001
+k_max_ratio     = 0.28
+k_points        = 24
+m_max_ratio     = 0.28
+m_points        = 15
+t_max_ratio     = 0.56
+shift_scale     = 1.0,0.8,0.6,0.4,0.2
+
+# ── 方向性：單調維度（沒列的維度交給 GP、支配比較時須相等）──
+mono_flips      = k+,s+
+mono_collapse   = k+,s+
+mono_margin     = 4
+
+# ── LSE ──
+beta            = 2.0
+n_init          = 8
+max_cells       = 60
+ambiguity_eps   = 0.02
+pick_rule       = clean
+warm_start_runs =

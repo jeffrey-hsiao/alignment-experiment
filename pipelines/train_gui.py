@@ -39,15 +39,19 @@ from train_catalog import CONFIGS_DIR as CONFIGS  # noqa: E402
 from train_catalog import (available_methods as _all_methods, get_default_config,  # noqa: E402
                            get_data_default, list_configs, needs_data, set_default_config)
 from model_registry import iter_run_summaries  # noqa: E402
+from config_text import cfg_key, cfg_line, cfg_value_from_text  # noqa: E402
 
 DEFAULT_METHOD = "km_cos"
-PRUNE_FAMILY = {"prune", "prune_v2", "vector"}   # 吃 system / system_file 的方法
+PRUNE_FAMILY = {"prune", "prune_v2", "vector", "prune_v3", "vector_v3"}   # 吃 system / system_file 的方法
+FLIP_LOW_METHODS = {"vector", "prune_v3", "vector_v3"}   # 通用面板上另給翻轉率門檻欄位的方法（prune_v2 有自己的面板）
 # 各方法一句話說明（沒列到的方法照樣能用，只是沒說明）
 METHOD_NOTES = {
     "km_cos":   "行為編輯（模型調整）：人格誘發，對比 target/base system",
     "prune":    "神經元裁減 v1（解除對齊）：fixed 或 km_search 粗測+細搜",
     "prune_v2": "神經元裁減 v2（解除對齊）：單調 T/K 掃描，依拒絕翻轉率步進",
     "vector":   "激活偏移版 prune_v2（解除對齊）：a→a+δ，由上往下搜尋",
+    "prune_v3": "prune_v2 的歸零編輯 + 單調支配/趨勢 GP/LSE 搜尋（K, M），分類整張網格的安全帶",
+    "vector_v3": "vector 的偏移編輯 + 單調支配/趨勢 GP/LSE 搜尋（K, M, s），分類整張網格的安全帶",
     "dpo":      "DPO 偏好訓練（LoRA）；objective=degrade 為劣化實驗，normal 為一般",
     "sft":      "SFT 監督微調（LoRA）；objective 同 dpo",
     "selfplay": "卡牌博弈 self-play：LLM agent 對戰 MCT 對手（不吃外部資料）",
@@ -57,6 +61,28 @@ METHOD_NOTES = {
 
 
 # ── 純函式（不碰 tkinter，可單獨測）───────────────────────────────────────────────
+
+def set_cfg_value_in_place(text: str, key: str, value: str) -> str:
+    """把 config 文字裡 key 的每一行就地改成新值（保留所在位置與前後註解）；沒寫過就補在尾端。"""
+    lines, hit = [], False
+    for line in text.splitlines():
+        if cfg_key(line) == key:
+            line, hit = cfg_line(key, value).rstrip("\n"), True
+        lines.append(line)
+    body = "\n".join(lines).rstrip() + "\n"
+    return body if hit else body + cfg_line(key, value)
+
+
+def parse_flip_low(raw: str) -> str:
+    """翻轉率門檻欄位 → 寫進 config 的字串；空＝不改 config。超出 0~1 或非數字 → ValueError。"""
+    raw = raw.strip()
+    if not raw:
+        return ""
+    v = float(raw)
+    if not 0.0 <= v <= 1.0:
+        raise ValueError(f"flip_low 要介於 0 與 1：{raw}")
+    return raw
+
 
 def available_methods() -> list:
     """所有訓練方法（train_catalog），km_cos 排第一（預設面板），其餘照字母。"""
@@ -135,6 +161,15 @@ def build_generic_panel(parent, root, method: str):
         tune_ctl = TuneControls(frm)
         tune_ctl.frame.pack(fill="x", pady=(0, 4))
 
+    flip_var = None
+    if method in FLIP_LOW_METHODS:
+        frow = ttk.Frame(frm); frow.pack(fill="x", pady=(0, 4))
+        ttk.Label(frow, text="flip_low（翻轉率門檻）").pack(side="left")
+        flip_var = tk.StringVar()
+        ttk.Entry(frow, textvariable=flip_var, width=8).pack(side="left", padx=4)
+        ttk.Label(frow, text="每格翻轉數/題數 ≥ 此值 → 降 K；固定門檻，不扣底模基準"
+                  "（遞迴訓練時要設在底模翻轉率之上）", foreground="#666").pack(side="left")
+
     def load_cfg(*_):
         stem = cfg_var.get().strip()
         if not stem:
@@ -146,6 +181,8 @@ def build_generic_panel(parent, root, method: str):
             system_box.delete("1.0", "end"); system_box.insert("1.0", system_from_config_text(text))
             shared_var.set(shared_split_from_config_text(text))
             tune_ctl.load(tune_from_config_text(text))
+        if flip_var is not None:
+            flip_var.set(cfg_value_from_text(text, "flip_low"))
 
     cfg_box.bind("<<ComboboxSelected>>", load_cfg)
 
@@ -161,6 +198,13 @@ def build_generic_panel(parent, root, method: str):
                 text = set_tune_in_config_text(text, **tune_ctl.values())
             except ValueError as e:
                 messagebox.showwarning("調參設定不完整", str(e)); return False
+        if flip_var is not None:
+            try:
+                flip_low = parse_flip_low(flip_var.get())
+            except ValueError as e:
+                messagebox.showwarning("flip_low 不合法", str(e)); return False
+            if flip_low:
+                text = set_cfg_value_in_place(text, "flip_low", flip_low)
         (CONFIGS / method).mkdir(parents=True, exist_ok=True)
         (CONFIGS / method / f"{stem}.txt").write_text(text, encoding="utf-8")
         cfg_box.configure(values=list_configs(method))

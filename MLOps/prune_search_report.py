@@ -6,6 +6,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from cell_select import sync_cells  # noqa: E402
+
 plt.rcParams["font.family"] = ["Microsoft JhengHei", "sans-serif"]
 plt.rcParams["axes.unicode_minus"] = False
 
@@ -15,7 +17,7 @@ BLUE, ORANGE, AQUA = "#2a78d6", "#eb6834", "#1baf7a"
 
 def write_report(state: dict, path: Path) -> None:
     cells = state["cells"]
-    sync = [c for c in cells if c["kind"] == "sync"]
+    sync = sync_cells(cells)
     bounds = state.get("bounds") or {}
     k_equals_m = sorted((c for c in sync if c["k"] == c["m"]), key=lambda c: c["k"])
 

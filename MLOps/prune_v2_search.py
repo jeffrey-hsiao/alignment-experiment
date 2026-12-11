@@ -25,9 +25,7 @@ _select / _top_cells / final checkpoint / 報表 / 顯示），只換掉「粗�
 resume 靠確定性重放：(T, K) 軌跡由各格的翻轉率決定，而翻轉率存在快取的 cell 裡，
 _evaluate 以 (kind,k,m,repeat) 為鍵直接命中已完成格，不重新生成，續跑接得回去。
 """
-import json
-
-from prune_search import KmSearchRunner, KmSearchError, run_sweep, ThresholdCriterion
+from prune_search import KmSearchRunner, run_sweep, ThresholdCriterion
 # checkpoint 寫入走 CellRunner._write_checkpoint（繼承自 KmSearchRunner → CellRunner）
 
 
@@ -35,23 +33,7 @@ class PruneV2Runner(KmSearchRunner):
     """與 KmSearchRunner 同介面，只覆寫 train() 的搜尋迴圈。"""
 
     def train(self, resume_from_checkpoint=False):
-        import types
-
-        from transformers import TrainerControl, TrainerState
-
-        if self.state_path.exists():
-            if not resume_from_checkpoint:
-                raise KmSearchError(f"{self.exp_dir.name} 已有結果，要接續請用："
-                                    f"python run.py train prune_v2 --resume {self.exp_dir.name}")
-            self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            print(f"接續：已完成 {len(self.state['cells'])} 格", flush=True)
-
-        state, control = TrainerState(), TrainerControl()
-        self.tracker = (state, control)
-        fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
-        for cb in self.callbacks:
-            cb.on_train_begin(fake_args, state, control)
-
+        fake_args = self._begin_train(resume_from_checkpoint, "prune_v2")
         self._prepare()
         # gen-2 單調 T/K 掃描：委派給共用的 run_sweep（同一份實作也給 km_cos 用）。
         # 跳格判準＝翻轉率 flips/n ≥ flip_low（固定門檻，只看 config；不扣未編輯基準，
@@ -76,6 +58,5 @@ class PruneV2Runner(KmSearchRunner):
         except Exception as e:
             print(f"略過圖表（v2 狀態與報表不相容）：{e}")
 
-        for cb in self.callbacks:
-            cb.on_train_end(fake_args, state, control)
+        self._end_train(fake_args)
         self._print_summary()

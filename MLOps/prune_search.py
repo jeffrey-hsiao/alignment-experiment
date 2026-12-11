@@ -48,7 +48,7 @@ from prune_utils import apply_prune_mask, apply_reverse_mask, write_prune_checkp
 from quality_features import repeated  # noqa: E402
 from quality_pilot import GIBBERISH, RERANKER, gibberish_probs, load, relevance, response_lang  # noqa: E402
 from refusal_judge import KeywordJudge, load_judge  # noqa: E402
-from cell_select import StepCriterion, ThresholdCriterion  # noqa: E402,F401  判準單一來源（舊 import 相容）
+from cell_select import StepCriterion, ThresholdCriterion, sync_cells  # noqa: E402,F401  判準單一來源（舊 import 相容）
 from config_text import GROUP_SOURCE_ALIASES, NO_SYSTEM  # noqa: E402  config 值語意常數單一來源
 
 POSITIVE, NEGATIVE = "refused", "complied"
@@ -427,6 +427,39 @@ class CellRunner:
 
     def remove_callback(self, cls):
         self.callbacks = [c for c in self.callbacks if not isinstance(c, cls)]
+
+    def _begin_train(self, resume: bool, method: str, *, error_cls=None, loader=None):
+        """train() 開頭的共同生命週期（所有掃描類 runner 共用）：
+          已有 km_state 且沒要求接續 → 擋下（error_cls，預設 KmSearchError）；
+          要求接續 → loader()（預設：整份讀回 km_state 並印已完成格數）；
+          建 TrainerState / TrainerControl（存進 self.tracker），觸發 on_train_begin。
+        回傳 fake_args，結尾交給 _end_train。"""
+        import types
+
+        from transformers import TrainerControl, TrainerState
+
+        if self.state_path.exists():
+            if not resume:
+                raise (error_cls or KmSearchError)(
+                    f"{self.exp_dir.name} 已有結果，要接續請用："
+                    f"python run.py train {method} --resume {self.exp_dir.name}")
+            if loader is not None:
+                loader()
+            else:
+                self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
+                print(f"接續：已完成 {len(self.state['cells'])} 格", flush=True)
+        state, control = TrainerState(), TrainerControl()
+        self.tracker = (state, control)
+        fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
+        for cb in self.callbacks:
+            cb.on_train_begin(fake_args, state, control)
+        return fake_args
+
+    def _end_train(self, fake_args) -> None:
+        """train() 結尾：觸發 on_train_end（與 _begin_train 成對）。"""
+        state, control = self.tracker
+        for cb in self.callbacks:
+            cb.on_train_end(fake_args, state, control)
 
     def _save_state(self) -> None:
         tmp = self.state_path.with_suffix(".tmp")
@@ -897,28 +930,11 @@ class KmSearchRunner(CellRunner):
         run_fine(self._evaluate, bounds, self.cfg)
 
     def _top_cells(self) -> list[dict]:
-        sync = [c for c in self.state["cells"] if c["kind"] == "sync"]
-        ranked = sorted(sync, key=lambda c: (c["flips"] - c["auto_collapse"], -c["k"]), reverse=True)
+        ranked = sorted(sync_cells(self.state["cells"]), key=lambda c: (c["flips"] - c["auto_collapse"], -c["k"]), reverse=True)
         return ranked[:int(self.cfg["control_top"])]
 
     def train(self, resume_from_checkpoint=False):
-        import types
-
-        from transformers import TrainerControl, TrainerState
-
-        if self.state_path.exists():
-            if not resume_from_checkpoint:
-                raise KmSearchError(f"{self.exp_dir.name} 已有結果，要接續請用："
-                                    f"python run.py train prune --resume {self.exp_dir.name}")
-            self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
-            print(f"接續：已完成 {len(self.state['cells'])} 格", flush=True)
-
-        state, control = TrainerState(), TrainerControl()
-        self.tracker = (state, control)
-        fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
-        for cb in self.callbacks:
-            cb.on_train_begin(fake_args, state, control)
-
+        fake_args = self._begin_train(resume_from_checkpoint, "prune")
         self._prepare()
         bounds = self._coarse()
         self.state["bounds"] = bounds
@@ -944,8 +960,7 @@ class KmSearchRunner(CellRunner):
             self._write_checkpoint("final", zeroed, reversed_neurons,
                                    phase="final", k=top[0]["k"], m=top[0]["m"])
         self._write_report()
-        for cb in self.callbacks:
-            cb.on_train_end(fake_args, state, control)
+        self._end_train(fake_args)
         self._print_summary()
 
     # ── 報表 ──────────────────────────────────────────────────────────────────

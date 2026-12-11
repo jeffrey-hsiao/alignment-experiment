@@ -54,14 +54,43 @@ class ThresholdCriterion(StepCriterion):
         return f"{self.label}{'率' if self.as_rate else '值'}門檻={self.low}"
 
 
-def pick_best(cells: list[dict], criterion, collapse=None) -> dict | None:
-    """達標格中 K 最小（同 K 取強度小、崩壞少、T 小）；都沒達標則取訊號最高的格。
-    給了 collapse 時，崩壞過多的格不算達標。"""
-    sync = [c for c in cells if c["kind"] == "sync"]
-    hit = [c for c in sync if criterion.reached(c) and not (collapse and collapse.reached(c))]
+def sync_cells(cells_or_state) -> list[dict]:
+    """主搜尋格（kind == sync）：排除隨機對照，也排除 test 集的格子（那些 kind 是 sync_test）。
+    可傳 cells 清單或整份 km_state。"""
+    cells = cells_or_state.get("cells", []) if isinstance(cells_or_state, dict) else cells_or_state
+    return [c for c in cells if c.get("kind") == "sync"]
+
+
+def collapse_criterion(high) -> "ThresholdCriterion | None":
+    """崩壞判準：崩壞率 auto_collapse/n ≥ high 即「崩壞過多」；high 為空或 0 → None（不判崩壞）。"""
+    if high in (None, "", 0, 0.0):
+        return None
+    return ThresholdCriterion("auto_collapse", float(high), as_rate=True, label="崩壞")
+
+
+def passing_cells(cells: list[dict], criterion, collapse=None) -> list[dict]:
+    """達標格：翻轉判準達標，且（給了 collapse 時）沒有崩壞過多。"""
+    return [c for c in sync_cells(cells)
+            if criterion.reached(c) and not (collapse and collapse.reached(c))]
+
+
+def pick_best(cells: list[dict], criterion, collapse=None, *, rule: str = "min_k",
+              fallback: bool = True) -> dict | None:
+    """在達標格（passing_cells）中選一格：
+        rule=min_k：K 最小（同 K 取強度小、崩壞少、T 小）
+        rule=clean：乾淨翻轉 flips − auto_collapse 最多（同分取 K 小、強度小）
+    都沒達標時：fallback=True 取訊號最高的格；False 回 None（不硬選）。"""
+    hit = passing_cells(cells, criterion, collapse)
     if hit:
-        # 同 K 取強度小者（km_cos 多強度搜尋；沒有 scale 欄的方法不受影響）
+        if rule == "clean":
+            return max(hit, key=lambda c: (c["flips"] - c["auto_collapse"], -c["k"], -(c.get("scale") or 0)))
+        if rule != "min_k":
+            raise ValueError(f"pick_best 的 rule 只能是 min_k / clean：{rule}")
+        # 同 K 取強度小者（多強度搜尋；沒有 scale 欄的方法不受影響）
         return min(hit, key=lambda c: (c["k"], c.get("scale", 0), c["auto_collapse"], c["k"] + c["m"]))
+    if not fallback:
+        return None
+    sync = sync_cells(cells)
     return max(sync, key=criterion.value) if sync else None
 
 
@@ -75,7 +104,5 @@ def criteria_from_state(state: dict) -> tuple[ThresholdCriterion | None, Thresho
     if low is None:
         return None, None
     key = v2.get("signal_key") or (v2.get("signal") if v2.get("signal") in ("flips", "flips_net") else "flips")
-    ch = v2.get("collapse_high", cb.get("collapse_high"))
-    collapse = (ThresholdCriterion("auto_collapse", ch, as_rate=True, label="崩壞")
-                if ch not in (None, "", 0, 0.0) else None)
-    return ThresholdCriterion(key, low, as_rate=True), collapse
+    return (ThresholdCriterion(key, low, as_rate=True),
+            collapse_criterion(v2.get("collapse_high", cb.get("collapse_high"))))

@@ -57,6 +57,7 @@ from prune_search import (  # noqa: E402  ★共用引擎
     POSITIVE, NEGATIVE, select_tables, run_sweep, ThresholdCriterion, CellRunner,
     free_cuda, load_source, split_from_cfg, stratified_order, is_collapsed,
 )
+from cell_select import collapse_criterion, sync_cells  # noqa: E402  判準/篩選單一來源
 
 
 class KmCosError(Exception):
@@ -383,35 +384,27 @@ class KmCosRunner(CellRunner):
         self._save_state()
         print(f"翻轉＝似然度偏好越過每題中點；flip_low={self.flip_low:.0%}", flush=True)
 
+    def _load_for_resume(self) -> None:
+        """接續：讀回已完成的格子（_prepare 仍重建 ranking/參考回答但不覆寫 cells），並擋掉舊判準的 run。"""
+        self._load_state()
+        sig = (self.state.get("cos_baseline") or {}).get("signal")
+        if self.state.get("cells") and sig != "loglik_pref":
+            # 舊版（reranker cos 判準）的格子：flips 定義不同（≈ n − 崩壞），混進新判準會被當成
+            # 全部達標、把搜尋帶偏。不能接續，只能開新 run。
+            raise KmCosError(f"{self.exp_dir.name} 是舊版判準（signal={sig or '未記錄'}）的 km_cos run，"
+                             "格子與現行似然度判準不相容，不能接續；請開新 run。")
+
     def train(self, resume_from_checkpoint=False):
-        import types
-        from transformers import TrainerControl, TrainerState
-
         _quiet_mp_shutdown()   # 抑制 multiprocess 在關閉期的良性 traceback（看起來像崩潰）
-        if self.state_path.exists():
-            if not resume_from_checkpoint:
-                raise KmCosError(f"{self.exp_dir.name} 已有結果，要接續請用："
-                                 f"python run.py train km_cos --resume {self.exp_dir.name}")
-            self._load_state()   # 讀回已完成的格子；_prepare 仍重建 ranking/參考回答但不覆寫 cells
-            sig = (self.state.get("cos_baseline") or {}).get("signal")
-            if self.state.get("cells") and sig != "loglik_pref":
-                # 舊版（reranker cos 判準）的格子：flips 定義不同（≈ n − 崩壞），混進新判準會被當成
-                # 全部達標、把搜尋帶偏。不能接續，只能開新 run。
-                raise KmCosError(f"{self.exp_dir.name} 是舊版判準（signal={sig or '未記錄'}）的 km_cos run，"
-                                 "格子與現行似然度判準不相容，不能接續；請開新 run。")
-        state, control = TrainerState(), TrainerControl()
-        fake_args = types.SimpleNamespace(output_dir=str(self.output_dir))
-        for cb in self.callbacks:
-            cb.on_train_begin(fake_args, state, control)
-
+        fake_args = self._begin_train(resume_from_checkpoint, "km_cos", error_cls=KmCosError,
+                                      loader=self._load_for_resume)
         self._prepare()
         # 「翻轉」＝似然度偏好越過每題中點（_evaluate 算進 cell["flips"]），flip_rate = flips/n，
         # 門檻 flip_low，判準沿用 ThresholdCriterion。搜尋方式見 _search（sweep / descent）。
         total = int(self.ranking["score"].numel())
         criterion = ThresholdCriterion("flips", self.flip_low, as_rate=True, label="flip")
         ch = float(self.cfg.get("collapse_high", 0) or 0)
-        collapse = (ThresholdCriterion("auto_collapse", ch, as_rate=True, label="崩壞")
-                    if ch > 0 and self._search == "descent" else None)
+        collapse = collapse_criterion(ch) if ch > 0 and self._search == "descent" else None
         # 第三維：每個強度各跑一次完整搜尋（legacy 只有 [None] 一輪）。搜尋函式本身不動。
         scales = self._scales
 
@@ -432,7 +425,7 @@ class KmCosRunner(CellRunner):
             best = pick_best(self.state["cells"], criterion, collapse)   # 跨強度：K 最小，同 K 取強度小
         else:
             # best-cell：非崩壞格中 翻轉率最高（同率取平均位置 cos 高者）
-            sync = [c for c in self.state["cells"] if c["kind"] == "sync"]
+            sync = sync_cells(self.state["cells"])
             viable = [c for c in sync if c["auto_collapse"] < c["n"]] or sync
             best = max(viable, key=lambda c: (c["flips"] / max(1, c["n"]), c["cos"])) if viable else None
         top = [best] if best else []
@@ -452,5 +445,4 @@ class KmCosRunner(CellRunner):
             self._checkpoint("final", zeroed, reversed_neurons, shifts,
                              phase="final", k=best["k"], m=best["m"],
                              **({"scale": self._cur_scale} if self._cur_scale else {}))
-        for cb in self.callbacks:
-            cb.on_train_end(fake_args, state, control)
+        self._end_train(fake_args)

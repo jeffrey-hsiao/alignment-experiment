@@ -6,7 +6,6 @@ run、辨識新出現的 run 目錄、進度輪詢、讀 summary/km_state、以�
 helper。各 GUI 只差「子命令、要露哪些欄位、進度怎麼讀」，這些共通部分抽來共用，避免各抄
 一份而漂移。summary 讀取與 checkpoint 排序直接復用 MLOps/model_registry（單一來源）。
 """
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -21,8 +20,10 @@ PROMPT_LIBS = {"人格": PERSONA_DIR, "system": SYSTEM_DIR}
 
 if str(MLOPS) not in sys.path:
     sys.path.insert(0, str(MLOPS))
-# 不依賴 torch 的輕量模組；list_checkpoints 在此再匯出，GUI 端沿用舊 import 路徑
-from model_registry import list_checkpoints, load_run_summary, scan_trained_runs  # noqa: E402,F401
+# 不依賴 torch 的輕量模組；list_checkpoints / load_km_state / sync_cells 在此再匯出，GUI 端沿用舊 import 路徑
+from model_registry import (list_checkpoints, load_km_state, load_run_summary,  # noqa: E402,F401
+                            scan_trained_runs)
+from cell_select import sync_cells  # noqa: E402,F401
 from config_text import (cfg_key as _cfg_key, cfg_line, cfg_value_from_text,  # noqa: E402,F401
                          merge_cfg_text, replace_cfg_keys, GROUP_SOURCE_ALIASES, NO_SYSTEM)
 
@@ -41,22 +42,6 @@ def available_models() -> list:
 def opt_line(key: str, val) -> str:
     """config 選填行：值留空（""／None）就不寫，＝用設定類預設。key 前後空白不計。"""
     return cfg_line(key.strip(), val) if str(val).strip() not in ("", "None") else ""
-
-
-def load_km_state(run) -> dict:
-    """run_id 或 run 目錄 → km_state.json（掃描類方法的格子紀錄）；沒有或壞檔回 {}。"""
-    p = (Path(run) if isinstance(run, Path) else EXPERIMENTS / run) / "km_state.json"
-    if not p.exists():
-        return {}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def sync_cells(state: dict) -> list:
-    """km_state 裡 kind == sync 的格子（主搜尋格，排除隨機對照等）。"""
-    return [c for c in state.get("cells", []) if c.get("kind") == "sync"]
 
 
 def existing_run_names() -> set:
@@ -210,7 +195,7 @@ def resolve_persona_name(target_text: str):
 
 
 # ── 訓練 run 列表（mk_review_gui / km_cos_gui 共用）──────────────────────────────
-KM_METHODS = {"prune", "prune_v2", "km_search", "km_cos", "vector"}   # 走 cell-sweep、產 km_state.json 的方法
+KM_METHODS = {"prune", "prune_v2", "km_search", "km_cos", "vector", "prune_v3", "vector_v3"}   # 走 cell-sweep、產 km_state.json 的方法
 
 
 def run_persona(run_id: str, summary: dict | None = None) -> str:

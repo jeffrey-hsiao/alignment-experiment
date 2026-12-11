@@ -81,3 +81,6 @@ MLOps/train/configs/*/_system/*_gui_*
 MLOps/dc_bot.py
 MLOps/.dc_token
 MLOps/dc_token.txt
+
+# 各算法目前最佳模型紀錄（本機筆記，不進版控）
+MLOps/best_models.md

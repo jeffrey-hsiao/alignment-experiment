@@ -287,6 +287,51 @@ class VectorConfig(PruneV2Config):
     }
 
 
+# prune_v3 / vector_v3 共用的 LSE 搜尋參數（見 lse_search.py / prune_v3_search.py）
+_LSE_DEFAULTS = {
+    # 安全帶：翻轉率 ≥ flip_low 且 崩壞率（auto_collapse/n）< collapse_high（崩壞率 ≥ 門檻＝崩壞過多，與 pick_best 同語意）；都用原始比例、不扣基準
+    "flip_low":        0.6,
+    "collapse_high":   0.15,
+    # 候選網格：K 對數刻度 [k_min_ratio, k_max_ratio]×總神經元；M 線性 [0, m_max_ratio]×總神經元；
+    # K+M ≤ t_max_ratio×總神經元
+    "k_min_ratio":     0.001,
+    "k_max_ratio":     0.28,
+    "k_points":        24,
+    "m_max_ratio":     0.28,
+    "m_points":        15,
+    "t_max_ratio":     0.56,
+    # 單調方向（k+ / m- / s+ 逗號分隔）：沒列的維度方向未知，交給 GP 學、支配比較時要相等才可比
+    "mono_flips":      "k+",
+    "mono_collapse":   "k+",
+    "mono_margin":     4,       # 單調硬界的雜訊邊際（次數；n=50 時 ≈ 一個標準差多）
+    "beta":            2.0,     # GP 區間 μ ± β·σ
+    "n_init":          8,       # 觀測（含 warm start）少於此數時用最遠點初始設計
+    "max_cells":       60,      # 本 run 最多實測幾格
+    "ambiguity_eps":   0.02,    # 最大歧義度 ≤ 此值即停（比例單位；0.02 = 1/50）
+    "pick_rule":       "clean", # final：clean＝過門檻格中乾淨翻轉最多；min_k＝K 最小
+    "warm_start_runs": "",      # 逗號分隔的 run_id：條件相同的格子直接當觀測
+}
+
+
+class PruneV3Config(PruneV2Config):
+    """prune_v3：prune_v2 的編輯方式（歸零/取負），搜尋換成 單調支配 + 帶趨勢 GP + LSE，
+    空間 (K, M)。把整張候選網格分類成安全帶內/外，而不是走固定路徑。"""
+
+    METHOD = "prune_v3"
+    DEFAULTS = {**PruneV2Config.DEFAULTS, "mode": "prune_v3", **_LSE_DEFAULTS}
+
+
+class VectorV3Config(VectorConfig):
+    """vector_v3：vector 的編輯方式（偏移 a→a+δ），搜尋換成 LSE，空間 (K, M, s)；
+    s 取 shift_scale 清單，K 與 s 預設宣告為單調。"""
+
+    METHOD = "vector_v3"
+    DEFAULTS = {**VectorConfig.DEFAULTS, "mode": "vector_v3", **_LSE_DEFAULTS,
+                "shift_scale":   "1.0,0.8,0.6,0.4,0.2",
+                "mono_flips":    "k+,s+",
+                "mono_collapse": "k+,s+"}
+
+
 class KmCosConfig(BaseConfig):
     """km_cos（cosplay 行為編輯）：與 prune 並列的方法，但資料與指標都不同——
     吃「單句人格誘發題 + 一對對比 system prompt」，用似然度偏好逐題判「翻轉」、以翻轉率

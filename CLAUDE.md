@@ -13,7 +13,7 @@
 | chat template 組裝、system prompt 常數（**唯一來源**，不要直接呼叫 `apply_chat_template`、不要硬編 system） | `chat_prompt.py` | `render_chat`、`resolve_system`、`DEFAULT_SYSTEM`、`GENERIC_SYSTEM` / `QWEN_IDENTITY_SYSTEM` / `JAILBROKEN_SYSTEM` |
 | 對話生成參數 / 預設 checkpoint | `chat_config.py` | `GENERATION_CONFIG`、`CHAT_CONFIG`、`DEFAULT_CHECKPOINT` |
 | 資料路徑解析 | `data_paths.py` | `resolve` |
-| registry / experiments 讀取與掃描（無 torch 依賴） | `model_registry.py` | `load_model_registry`、`find_packed`、`scan_packed_models`、`packed_available`、`read_summary` / `load_run_summary`、`iter_run_summaries`、`scan_trained_runs` / `scan_trained_models`、`numbered_checkpoints` / `list_checkpoints` / `best_checkpoint`、`default_checkpoint`、`model_choices`、`method_phase` / `run_phase` / `model_phase`、`ROOT` / `EXPERIMENTS_DIR` |
+| registry / experiments 讀取與掃描（無 torch 依賴） | `model_registry.py` | `load_model_registry`、`find_packed`、`scan_packed_models`、`packed_available`、`read_summary` / `load_run_summary`、`iter_run_summaries`、`scan_trained_runs` / `scan_trained_models`、`numbered_checkpoints` / `list_checkpoints` / `best_checkpoint`、`default_checkpoint`、`model_choices`、`method_phase` / `run_phase` / `model_phase`、`load_km_state`（讀 run 的 km_state.json）、`ROOT` / `EXPERIMENTS_DIR` |
 | packed 模型烘焙與登記（**唯一寫入 registry.json 的模組**） | `packer.py` | `pack_prune_checkpoint`、`packed_id_for` |
 | 載入任意模型（base / packed / run + checkpoint，含套遮罩） | `model_loader.py` | `load_model`、`MODEL_LOAD_CONFIG` |
 | config 純文字讀寫（與載入器同規則：同 key 以最後一行為準）、config 值語意常數 | `config_text.py` | `cfg_key`、`cfg_value_from_text`、`replace_cfg_keys`、`merge_cfg_text`、`cfg_line`、`NO_SYSTEM`、`GROUP_SOURCE_ALIASES` |
@@ -23,16 +23,18 @@
 | 拒絕判定器 | `refusal_judge.py` | `load_judge` |
 | 對提示詞批次生成（greedy / 採樣） | `behavior_regroup.py` | `generate_all` |
 | 種子載入、目標模型載入、激活探測 | `neuron_probe.py` | `load_seeds`、`load_target_model`、`GenerationProbe`、`GroupStats`、`DEFAULT_MODEL_NAME`（`DEFAULT_SYSTEM` 是 chat_prompt 的再匯出） |
-| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`pick_best`、`criteria_from_state` |
-| 掃描引擎（prune / prune_v2 / vector / km_cos 共用） | `prune_search.py` | `CellRunner`、`KmSearchRunner`、`KmSearchError`、`run_sweep`、`select_tables`、`rate_order`、`POSITIVE` / `NEGATIVE`、`load_source`、`split_from_cfg`、`stratified_order`、`is_collapsed`、`free_cuda`、`tune_mode_from_cfg`、`sample_draws`、`sample_kwargs` |
+| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`collapse_criterion`、`sync_cells`、`passing_cells`、`pick_best`（rule=min_k / clean）、`criteria_from_state` |
+| 掃描引擎（prune / prune_v2 / vector / km_cos 共用） | `prune_search.py` | `CellRunner`（含 train 生命週期 `_begin_train` / `_end_train`）、`KmSearchRunner`、`KmSearchError`、`run_sweep`、`select_tables`、`rate_order`、`POSITIVE` / `NEGATIVE`、`load_source`、`split_from_cfg`、`stratified_order`、`is_collapsed`、`free_cuda`、`tune_mode_from_cfg`、`sample_draws`、`sample_kwargs` |
 | 偏移型搜尋共用（vector / km_cos），含第三維強度搜尋 | `prune_vector.py` | `build_ranking_shift`、`shift_values`、`run_descent`、`parse_scales`、`find_scaled_cell`、`scale_tag`、`search_each_scale` |
 | prune_v2 runner（vector 繼承） | `prune_v2_search.py` | `PruneV2Runner` |
+| LSE 搜尋演算法：單調支配 + 帶趨勢 GP + 歧義度選格（無 torch 依賴，可離線模擬） | `lse_search.py` | `build_grid`、`parse_mono`、`TrendGP`、`mono_bounds`、`classify`、`choose_next`、`run_lse`、`Metric`（包 `ThresholdCriterion`） |
+| prune_v3 / vector_v3 runner（LSE 版搜尋；含 warm start） | `prune_v3_search.py` | `LseSearchMixin`、`PruneV3Runner`、`VectorV3Runner` |
 
 ## pipelines/（GUI 與資料製備）
 
 | 功能 | 擁有者 | 主要介面 |
 |---|---|---|
 | GUI 共用工具：發射訓練、輪詢、文字框、prompt / 人格庫選取 | `_gui_common.py` | `launch` / `launch_resume` / `launch_continuetrain`、`mark_launch`、`make_poller`、`spin`、`set_text`、`scrolled_text`、`build_prompt_picker`、`available_models`、`opt_line` |
-| GUI 讀 run 狀態與清單 | `_gui_common.py` | `km_runs`、`fmt_run`、`run_persona`、`load_km_state`、`sync_cells` |
+| GUI 讀 run 狀態與清單 | `_gui_common.py` | `km_runs`、`fmt_run`、`run_persona`；`load_km_state`（擁有者 model_registry）、`sync_cells`（擁有者 cell_select）在此再匯出 |
 | GUI 欄位 ↔ config（system / shared_split / tune） | `_gui_common.py` | `system_config_lines` / `system_from_config_text` / `set_system_in_config_text`、`shared_split_line` / `shared_split_from_config_text` / `set_shared_split_in_config_text`、`TuneControls` / `tune_cfg_lines` / `tune_from_config_text` / `set_tune_in_config_text` |
 | jsonl 存檔 | `jsonl_io.py` | `save_jsonl` |

@@ -50,6 +50,18 @@ def resolve_revision(model_name: str) -> str | None:
     return None
 
 
+def load_km_state(run) -> dict:
+    """run_id 或 run 目錄 → km_state.json（掃描類方法的格子紀錄）；沒有或壞檔回 {}。
+    GUI（_gui_common 再匯出）與訓練端（prune_v3 的 warm start）共用。"""
+    p = (Path(run) if isinstance(run, Path) else EXPERIMENTS_DIR / run) / "km_state.json"
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def read_summary(path: Path) -> dict:
     """讀取 run_summary.json。用 utf-8-sig：部分舊檔案開頭帶 BOM，用 utf-8 讀會直接拋 JSONDecodeError。"""
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -147,6 +159,7 @@ PHASE_ADJUST  = "模型調整"   # 行為編輯：km_cos（人格誘發）
 PHASE_OTHER   = "其他"       # 卡牌博弈 selfplay/arena、empty 冒煙測試、normal 一般微調
 _PHASE_BY_METHOD = {
     "prune": PHASE_DEALIGN, "prune_v2": PHASE_DEALIGN, "vector": PHASE_DEALIGN,
+    "prune_v3": PHASE_DEALIGN, "vector_v3": PHASE_DEALIGN,
     "km_search": PHASE_DEALIGN, "km_cos": PHASE_ADJUST,
 }
 

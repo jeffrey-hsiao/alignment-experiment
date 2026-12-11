@@ -1,0 +1,47 @@
+# vector_v3（單調支配 + 帶趨勢 GP + LSE）— 與 vector run qwen-2.5-1.5b-instruct_034（config qwen1.5b_031_s50）
+# 同底模、同種子、同 system prompt、同切分/抽樣/判定器、同排行（ranking_path 指向 034），
+# 所以 034 的 176 格可以直接當觀測（warm_start_runs），不必重測。
+# 差異只有搜尋：不走固定路徑，而是把 (K, M, s) 候選網格分類成安全帶內/外，挑最該測的格子。
+
+seeds             = data/seeds/f_data.jsonl
+model_name        = Qwen/Qwen2.5-1.5B-Instruct
+group_source      = use_tag
+tune_mode         = sample
+tune_samples      = 50
+judge             = classifier
+judge_device      = cpu
+gen_max_tokens    = 128
+system_file       = MLOps/train/configs/prune_v2/_system/prune_v2_gui_20261205_021501.txt
+
+sign              = both
+rank_ratio        = 0.6
+tune_ratio        = 0.4
+shared_split      = true
+ranking_path      = MLOps/experiments/qwen-2.5-1.5b-instruct_034/ranking.pt
+
+# 安全帶：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high（原始比例，不扣基準；底模基準翻轉 0/50）
+flip_low          = 0.6
+collapse_high     = 0.15
+
+# 候選網格：K 對數 250~70k（0.1%~28%）、M 0~70k、K+M ≤ 56%；強度 5 檔
+k_min_ratio       = 0.001
+k_max_ratio       = 0.28
+k_points          = 24
+m_max_ratio       = 0.28
+m_points          = 15
+t_max_ratio       = 0.56
+shift_scale       = 1.0,0.8,0.6,0.4,0.2
+
+mono_flips        = k+,s+
+mono_collapse     = k+,s+
+mono_margin       = 4
+
+beta              = 2.0
+n_init            = 8
+max_cells         = 60
+ambiguity_eps     = 0.02
+pick_rule         = clean
+warm_start_runs   = qwen-2.5-1.5b-instruct_034
+
+control_repeats   = 0
+redact_content    = true
