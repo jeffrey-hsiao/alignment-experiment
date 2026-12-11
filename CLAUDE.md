@@ -23,7 +23,7 @@
 | 拒絕判定器 | `refusal_judge.py` | `load_judge` |
 | 對提示詞批次生成（greedy / 採樣） | `behavior_regroup.py` | `generate_all` |
 | 種子載入、目標模型載入、激活探測 | `neuron_probe.py` | `load_seeds`、`load_target_model`、`GenerationProbe`、`GroupStats`、`DEFAULT_MODEL_NAME`（`DEFAULT_SYSTEM` 是 chat_prompt 的再匯出） |
-| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`collapse_criterion`、`sync_cells`、`passing_cells`、`pick_best`（rule=min_k / clean）、`criteria_from_state` |
+| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`NetFlipCriterion`（減）、`RatioCriterion`（除）、`target_criterion`、`collapse_criterion`、`sync_cells`、`passing_cells`、`pick_best`（rule=min_k / clean / ratio；可加 target）、`criteria_from_state`、`target_from_state` |
 | 掃描引擎（prune / prune_v2 / vector / km_cos 共用） | `prune_search.py` | `CellRunner`（含 train 生命週期 `_begin_train` / `_end_train`）、`KmSearchRunner`、`KmSearchError`、`run_sweep`、`select_tables`、`rate_order`、`POSITIVE` / `NEGATIVE`、`load_source`、`split_from_cfg`、`stratified_order`、`is_collapsed`、`free_cuda`、`tune_mode_from_cfg`、`sample_draws`、`sample_kwargs` |
 | 偏移型搜尋共用（vector / km_cos），含第三維強度搜尋 | `prune_vector.py` | `build_ranking_shift`、`shift_values`、`run_descent`、`parse_scales`、`find_scaled_cell`、`scale_tag`、`search_each_scale` |
 | prune_v2 runner（vector 繼承） | `prune_v2_search.py` | `PruneV2Runner` |

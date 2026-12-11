@@ -167,8 +167,10 @@ def build_generic_panel(parent, root, method: str):
         ttk.Label(frow, text="flip_low（翻轉率門檻）").pack(side="left")
         flip_var = tk.StringVar()
         ttk.Entry(frow, textvariable=flip_var, width=8).pack(side="left", padx=4)
-        ttk.Label(frow, text="每格翻轉數/題數 ≥ 此值 → 降 K；固定門檻，不扣底模基準"
-                  "（遞迴訓練時要設在底模翻轉率之上）", foreground="#666").pack(side="left")
+        hint = ("predict_target=raw 時的翻轉率下限（預測值 predict_target、target_low、collapse_high 在下方設定檔裡改）"
+                if method.endswith("_v3") else "每格翻轉數/題數 ≥ 此值 → 降 K")
+        ttk.Label(frow, text=hint + "；固定門檻，不扣底模基準（遞迴訓練時要設在底模翻轉率之上）",
+                  foreground="#666").pack(side="left")
 
     def load_cfg(*_):
         stem = cfg_var.get().strip()

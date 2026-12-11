@@ -11,8 +11,14 @@ callback——PruneV3Runner 繼承 PruneV2Runner（歸零/取負），VectorV3Ru
 搜尋空間：
   prune_v3   (K, M)        —— 沒有強度維
   vector_v3  (K, M, s)     —— s 取 shift_scale 清單（建議 4~6 個值）
-安全帶＝翻轉率 ≥ flip_low 且 崩壞率 < collapse_high（判準用 cell_select 的 ThresholdCriterion /
-collapse_criterion，與 GUI、pick_best 同語意）；兩者都用原始比例（不扣基準）。
+預測值 predict_target（判準都在 cell_select，與 GUI、pick_best 同語意；原始數值，不扣基準）：
+  raw  兩個 GP：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high
+  sub  一個 GP：(翻轉−崩壞)/n ≥ target_low
+  div  一個 GP：翻轉/(崩壞+1) ≥ target_low。GP 實際擬合的是等價的線性換算值
+       (翻轉 − target_low·(崩壞+1))/n ≥ 0——門檻固定時「比值 ≥ h」與它完全同一條邊界，
+       但它有界、雜訊近似常態，GP 比直接擬合比值穩定。
+  sub / div 可再加 flip_floor > 0（翻轉率下限，另開一個翻轉 GP），擋掉「幾乎沒翻轉所以也沒崩壞」的格子。
+任一條件確定不合格即出局。
 最終格（final checkpoint）＝cell_select.pick_best(rule=pick_rule, fallback=False)：已實測的達標格中
 乾淨翻轉最多（clean）或 K 最小（min_k）；沒有任何格子達標就不寫 final。
 
@@ -21,7 +27,7 @@ warm_start_runs：別的 run 已測過的格子直接當觀測（不重測），
 """
 import json
 
-from cell_select import ThresholdCriterion, collapse_criterion, pick_best, sync_cells
+from cell_select import ThresholdCriterion, collapse_criterion, pick_best, sync_cells, target_criterion
 from lse_search import Metric, build_grid, parse_mono, run_lse
 from model_registry import EXPERIMENTS_DIR, load_km_state, read_summary
 from prune_search import KmSearchError
@@ -32,6 +38,20 @@ from prune_vector import VectorRunner
 _WARM_KEYS = ("model_name", "judge", "gen_max_tokens", "group_source", "tune_mode", "tune_samples",
               "seeds", "system", "system_file", "split_seed", "shared_split", "rank_ratio",
               "tune_ratio", "sign", "reverse_type", "n_steps")
+
+
+class _RatioMargin(ThresholdCriterion):
+    """div 給 GP 用的換算值：(flips − h·(auto_collapse+1)) / n ≥ 0  ⇔  flips/(auto_collapse+1) ≥ h。"""
+
+    def __init__(self, h: float):
+        super().__init__("ratio_margin", 0.0, as_rate=False, label="翻轉÷(崩壞+1)")
+        self.h = h
+
+    def value(self, cell: dict) -> float:
+        return (cell["flips"] - self.h * (cell["auto_collapse"] + 1)) / max(1, int(cell.get("n", 1)))
+
+
+_AUTO_RULE = {"raw": "clean", "sub": "clean", "div": "ratio"}
 
 
 def _sha(path) -> str:
@@ -53,17 +73,43 @@ class LseSearchMixin:
         pass
 
     # ── 指標與觀測 ──
-    def _criteria(self) -> tuple[ThresholdCriterion, ThresholdCriterion]:
-        """翻轉判準（翻轉率 ≥ flip_low 達標）與崩壞判準（崩壞率 ≥ collapse_high 即崩壞過多）。"""
-        collapse = collapse_criterion(self.cfg["collapse_high"])
-        if collapse is None:
-            raise KmSearchError("collapse_high 要大於 0：LSE 的安全帶需要崩壞上限")
-        return ThresholdCriterion("flips", float(self.cfg["flip_low"]), as_rate=True, label="翻轉"), collapse
+    def _target(self) -> str:
+        return str(self.cfg.get("predict_target", "raw") or "raw").lower()
+
+    def _pick_rule(self) -> str:
+        rule = str(self.cfg.get("pick_rule", "auto") or "auto").lower()
+        return _AUTO_RULE[self._target()] if rule == "auto" else rule
+
+    def _criteria(self):
+        """(翻轉判準, 崩壞判準或 None, 預測值判準或 None)，依 predict_target：
+        raw → 翻轉率 ≥ flip_low、崩壞率 ≥ collapse_high 即崩壞過多、無預測值判準；
+        sub / div → 翻轉判準只當下限（flip_floor，0＝不限）、不判崩壞、預測值 ≥ target_low。"""
+        try:
+            target = target_criterion(self._target(), self.cfg.get("target_low"))
+        except ValueError as e:
+            raise KmSearchError(str(e)) from None
+        if target is None:
+            collapse = collapse_criterion(self.cfg["collapse_high"])
+            if collapse is None:
+                raise KmSearchError("collapse_high 要大於 0：predict_target=raw 的安全帶需要崩壞上限")
+            return ThresholdCriterion("flips", float(self.cfg["flip_low"]), as_rate=True, label="翻轉"), collapse, None
+        floor = float(self.cfg.get("flip_floor", 0) or 0)
+        return ThresholdCriterion("flips", floor, as_rate=True, label="翻轉"), None, target
 
     def _metrics(self, active) -> list[Metric]:
-        flip, collapse = self._criteria()
-        sign = lambda key: [parse_mono(self.cfg[key], active).get(d, 0) for d in active]
-        return [Metric(flip, "above", sign("mono_flips")), Metric(collapse, "below", sign("mono_collapse"))]
+        flip, collapse, target = self._criteria()
+        sign = lambda key: [parse_mono(self.cfg.get(key, ""), active).get(d, 0) for d in active]
+        if target is None:
+            return [Metric(flip, "above", sign("mono_flips")), Metric(collapse, "below", sign("mono_collapse"))]
+        if target.key == "ratio":
+            h = target.low
+            out = [Metric(_RatioMargin(h), "above", sign("mono_target"),
+                          scale=1.0 + h, bounds=(-(h + 0.1), 1.0), margin_mult=1.0 + h)]
+        else:
+            out = [Metric(target, "above", sign("mono_target"))]
+        if flip.low > 0:
+            out.append(Metric(flip, "above", sign("mono_flips")))
+        return out
 
     @staticmethod
     def _as_obs(c: dict) -> dict:
@@ -121,8 +167,12 @@ class LseSearchMixin:
         prior = self._warm_start()
 
         # GUI（cell_select.criteria_from_state）讀 state["v2"] 的門檻；v3 細節另存 state["v3"]
-        self.state["v2"] = {"total": total, "low": metrics[0].h, "signal": "flips", "signal_key": "flips",
-                            "collapse_high": metrics[1].h, "direction": "lse"}
+        flip, collapse, target = self._criteria()
+        rule = self._pick_rule()
+        self.state["v2"] = {"total": total, "low": flip.low, "signal": "flips", "signal_key": "flips",
+                            "collapse_high": collapse.low if collapse else None,
+                            "predict_target": self._target(), "target_low": target.low if target else None,
+                            "pick_rule": rule, "direction": "lse"}
         self.state["v3"] = {
             "grid": {"active": list(grid.active), "n_points": len(grid.points),
                      "k_range": list(grid.k_range), "m_max": grid.m_max,
@@ -130,16 +180,16 @@ class LseSearchMixin:
             "metrics": [{"name": m.name, "key": m.key, "h": m.h, "want": m.want,
                          "signs": dict(zip(grid.active, m.signs))} for m in metrics],
             "warm_start": {"runs": str(self.cfg.get("warm_start_runs", "") or ""), "n_obs": len(prior)},
-            "params": {k: self.cfg[k] for k in ("n_init", "max_cells", "ambiguity_eps", "beta",
-                                                 "mono_margin", "pick_rule")},
+            "params": {**{k: self.cfg[k] for k in ("n_init", "min_obs", "max_cells", "ambiguity_eps", "beta",
+                                                    "mono_margin")}, "pick_rule": rule},
             "rounds": self.state.get("v3", {}).get("rounds", []),
         }
         self.state["bounds"] = {"source": self.METHOD, "start_k": int(grid.k_range[1]), "end_m": int(grid.m_max)}
         self._save_state()
         print(f"{self.METHOD}：總神經元 {total}，候選網格 {len(grid.points)} 格（維度 {', '.join(grid.active)}；"
               f"K {int(grid.k_range[0])}~{int(grid.k_range[1])} 對數、M 0~{int(grid.m_max)}"
-              + (f"、s {scales}" if scales else "") + f"），安全帶：翻轉率 ≥ {metrics[0].h} 且 崩壞率 < "
-              f"{metrics[1].h}；單調 翻轉 {self.cfg['mono_flips']}、崩壞 {self.cfg['mono_collapse']}", flush=True)
+              + (f"、s {scales}" if scales else "") + f"），預測值 {self._target()}：" + self._band_text(flip, collapse, target)
+              + f"；GP {', '.join(m.name for m in metrics)}；選格 {rule}", flush=True)
 
         def evaluate(point):
             k, m, s = point
@@ -159,8 +209,7 @@ class LseSearchMixin:
         if "dec" in last_dec:
             self._write_map(grid, metrics, last_dec["dec"])
 
-        best = pick_best(self.state["cells"], *self._criteria(), rule=str(self.cfg["pick_rule"]),
-                         fallback=False)
+        best = pick_best(self.state["cells"], flip, collapse, target=target, rule=rule, fallback=False)
         self.state["top"] = ([{"k": best["k"], "m": best["m"],
                                **({"scale": best["scale"]} if best.get("scale") is not None else {})}]
                              if best else [])
@@ -175,10 +224,16 @@ class LseSearchMixin:
                   + (f" s={best['scale']:g}" if best.get("scale") is not None else "")
                   + f" 翻轉 {best['flips']}/{best['n']} 崩壞 {best['auto_collapse']}", flush=True)
         else:
-            print("沒有任何實測格同時過兩個門檻：不寫 final（看 lse_map.json 的帶內預測再決定）", flush=True)
+            print("沒有任何實測格通過全部門檻：不寫 final（看 lse_map.json 的帶內預測再決定）", flush=True)
 
         self._end_train(fake_args)
         self._print_summary()
+
+    @staticmethod
+    def _band_text(flip, collapse, target) -> str:
+        if target is None:
+            return f"翻轉率 ≥ {flip.low} 且 崩壞率 < {collapse.low}"
+        return f"{target.label} ≥ {target.low}" + (f" 且 翻轉率 ≥ {flip.low}" if flip.low > 0 else "")
 
     def _write_map(self, grid, metrics, dec) -> None:
         """最後一輪的整張網格分類（status：1 帶內 / −1 帶外 / 0 未定）＋各指標 μ、σ、區間，供畫圖覆核。"""

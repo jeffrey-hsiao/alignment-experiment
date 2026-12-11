@@ -14,7 +14,12 @@ group_source    = auto
 tune_mode       = each
 shared_split    = false
 
-# ── 安全帶（兩個門檻都用原始比例，不扣未編輯基準）──
+# ── 安全帶（門檻都用原始比例，不扣未編輯基準）──
+# 預測值：raw＝翻轉 GP + 崩壞 GP（flip_low / collapse_high）；sub＝(翻轉−崩壞)/n；div＝翻轉/(崩壞+1)
+predict_target  = raw
+# sub / div 的門檻（必填 > 0）與選配的翻轉率下限（> 0 另開翻轉 GP）
+target_low      = 0
+flip_floor      = 0
 flip_low        = 0.6
 collapse_high   = 0.15
 
@@ -29,12 +34,15 @@ t_max_ratio     = 0.56
 # ── 方向性：單調維度（沒列的維度交給 GP、支配比較時須相等）──
 mono_flips      = k+
 mono_collapse   = k+
+# sub / div 預測值的單調方向，留空＝未知
+mono_target     =
 mono_margin     = 4
 
 # ── LSE ──
 beta            = 2.0
 n_init          = 8
+min_obs         = 20
 max_cells       = 60
 ambiguity_eps   = 0.02
-pick_rule       = clean
+pick_rule       = auto
 warm_start_runs =

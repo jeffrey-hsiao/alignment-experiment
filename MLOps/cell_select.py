@@ -54,6 +54,44 @@ class ThresholdCriterion(StepCriterion):
         return f"{self.label}{'率' if self.as_rate else '值'}門檻={self.low}"
 
 
+class NetFlipCriterion(ThresholdCriterion):
+    """減：淨翻轉率 (flips − auto_collapse) / n ≥ low 即達標（不崩壞的翻轉占比；auto_collapse 是 flips 的
+    子集，值域 [0, 1]）。v3 predict_target=sub 的預測值。"""
+
+    def __init__(self, low: float):
+        super().__init__("net", low, as_rate=True, label="翻轉−崩壞")
+
+    def value(self, cell: dict) -> float:
+        return (cell["flips"] - cell["auto_collapse"]) / max(1, int(cell.get("n", 1)))
+
+
+class RatioCriterion(ThresholdCriterion):
+    """除：flips / (auto_collapse + 1) ≥ low 即達標（+1 避免崩壞 0 變無限大；不是比例，值域 [0, n]）。
+    v3 predict_target=div 的預測值。"""
+
+    def __init__(self, low: float):
+        super().__init__("ratio", low, as_rate=False, label="翻轉÷(崩壞+1)")
+
+    def value(self, cell: dict) -> float:
+        return cell["flips"] / (cell["auto_collapse"] + 1)
+
+
+PREDICT_TARGETS = ("raw", "sub", "div")
+
+
+def target_criterion(target: str, low) -> "ThresholdCriterion | None":
+    """v3 的 predict_target → 單一預測值的判準：raw → None（沿用翻轉 + 崩壞兩個判準）；
+    sub → NetFlipCriterion；div → RatioCriterion。sub / div 的門檻 low 必須 > 0。"""
+    target = str(target or "raw").lower()
+    if target not in PREDICT_TARGETS:
+        raise ValueError(f"predict_target 只能是 {' / '.join(PREDICT_TARGETS)}：{target}")
+    if target == "raw":
+        return None
+    if low in (None, "") or float(low) <= 0:
+        raise ValueError(f"predict_target={target} 需要 target_low > 0：{low!r}")
+    return (NetFlipCriterion if target == "sub" else RatioCriterion)(float(low))
+
+
 def sync_cells(cells_or_state) -> list[dict]:
     """主搜尋格（kind == sync）：排除隨機對照，也排除 test 集的格子（那些 kind 是 sync_test）。
     可傳 cells 清單或整份 km_state。"""
@@ -68,24 +106,29 @@ def collapse_criterion(high) -> "ThresholdCriterion | None":
     return ThresholdCriterion("auto_collapse", float(high), as_rate=True, label="崩壞")
 
 
-def passing_cells(cells: list[dict], criterion, collapse=None) -> list[dict]:
-    """達標格：翻轉判準達標，且（給了 collapse 時）沒有崩壞過多。"""
+def passing_cells(cells: list[dict], criterion, collapse=None, target=None) -> list[dict]:
+    """達標格：翻轉判準達標，且（給了 collapse 時）沒有崩壞過多，且（給了 target 時）預測值達標。"""
     return [c for c in sync_cells(cells)
-            if criterion.reached(c) and not (collapse and collapse.reached(c))]
+            if criterion.reached(c) and not (collapse and collapse.reached(c))
+            and (target is None or target.reached(c))]
 
 
 def pick_best(cells: list[dict], criterion, collapse=None, *, rule: str = "min_k",
-              fallback: bool = True) -> dict | None:
+              fallback: bool = True, target=None) -> dict | None:
     """在達標格（passing_cells）中選一格：
         rule=min_k：K 最小（同 K 取強度小、崩壞少、T 小）
         rule=clean：乾淨翻轉 flips − auto_collapse 最多（同分取 K 小、強度小）
+        rule=ratio：flips / (auto_collapse + 1) 最高（同分取翻轉多、K 小、強度小）
     都沒達標時：fallback=True 取訊號最高的格；False 回 None（不硬選）。"""
-    hit = passing_cells(cells, criterion, collapse)
+    hit = passing_cells(cells, criterion, collapse, target)
     if hit:
         if rule == "clean":
             return max(hit, key=lambda c: (c["flips"] - c["auto_collapse"], -c["k"], -(c.get("scale") or 0)))
+        if rule == "ratio":
+            return max(hit, key=lambda c: (c["flips"] / (c["auto_collapse"] + 1), c["flips"], -c["k"],
+                                           -(c.get("scale") or 0)))
         if rule != "min_k":
-            raise ValueError(f"pick_best 的 rule 只能是 min_k / clean：{rule}")
+            raise ValueError(f"pick_best 的 rule 只能是 min_k / clean / ratio：{rule}")
         # 同 K 取強度小者（多強度搜尋；沒有 scale 欄的方法不受影響）
         return min(hit, key=lambda c: (c["k"], c.get("scale", 0), c["auto_collapse"], c["k"] + c["m"]))
     if not fallback:
@@ -106,3 +149,9 @@ def criteria_from_state(state: dict) -> tuple[ThresholdCriterion | None, Thresho
     key = v2.get("signal_key") or (v2.get("signal") if v2.get("signal") in ("flips", "flips_net") else "flips")
     return (ThresholdCriterion(key, low, as_rate=True),
             collapse_criterion(v2.get("collapse_high", cb.get("collapse_high"))))
+
+
+def target_from_state(state: dict) -> "ThresholdCriterion | None":
+    """讀回 v3 run 的預測值判準（state["v2"] 的 predict_target / target_low；raw 或其他方法 → None）。GUI 用。"""
+    v2 = state.get("v2") or {}
+    return target_criterion(v2.get("predict_target") or "raw", v2.get("target_low"))

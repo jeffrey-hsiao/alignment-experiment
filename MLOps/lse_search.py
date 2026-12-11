@@ -208,10 +208,17 @@ class Metric:
     不另寫一套）＋ LSE 需要的兩項：
       want='above'：達標才好（翻轉：翻轉率 ≥ flip_low）
       want='below'：達標是壞事（崩壞：崩壞率 ≥ collapse_high 即崩壞過多，與 pick_best 同語意）
-      signs：每個搜尋維度的單調方向（+1 / −1 / 0＝未知）"""
+      signs：每個搜尋維度的單調方向（+1 / −1 / 0＝未知）
+    值不是 [0,1] 比例的指標（如 div 換算值）另給：
+      scale：擬合前 y 除以它、預測再乘回（讓 GP 的振幅 / 雜訊邊界維持在比例尺度）
+      bounds：預測區間的合理值域（clip 用）
+      margin_mult：單調界的雜訊邊際倍數（一次「次數」雜訊在這個指標上放大幾倍）"""
     crit: ThresholdCriterion
     want: str
     signs: list[int]
+    scale: float = 1.0
+    bounds: tuple = (0.0, 1.0)
+    margin_mult: float = 1.0
 
     @property
     def name(self) -> str:
@@ -250,14 +257,15 @@ def classify(grid: Grid, metrics: list[Metric], observations: list[dict], *,
     detail = {}
     for mt in metrics:
         y = np.asarray([mt.crit.value(o) for o in observations], dtype=float)
-        gp = TrendGP(mt.signs, seed=seed).fit(U_o, y)
+        gp = TrendGP(mt.signs, seed=seed).fit(U_o, y / mt.scale)
         mu, sd = gp.predict(U_c)
-        lo, hi = mono_bounds(R_o, y, margin_counts / n if len(n) else n, R_c, mt.signs)
+        mu, sd = mu * mt.scale, sd * mt.scale
+        lo, hi = mono_bounds(R_o, y, mt.margin_mult * margin_counts / n if len(n) else n, R_c, mt.signs)
         g_lo, g_hi = mu - beta * sd, mu + beta * sd
         f_lo, f_hi = np.maximum(g_lo, lo), np.minimum(g_hi, hi)
         clash = f_lo > f_hi                       # 雜訊讓單調界與 GP 互相矛盾 → 退回 GP 區間
         f_lo[clash], f_hi[clash] = g_lo[clash], g_hi[clash]
-        f_lo, f_hi = np.clip(f_lo, 0.0, 1.0), np.clip(f_hi, 0.0, 1.0)
+        f_lo, f_hi = np.clip(f_lo, *mt.bounds), np.clip(f_hi, *mt.bounds)
         # 區間版的 ThresholdCriterion.reached（值 ≥ h 為達標）：整段 ≥ h 確定達標、整段 < h 確定未達
         reached, missed = f_lo >= mt.h, f_hi < mt.h
         good, bad = (reached, missed) if mt.want == "above" else (missed, reached)
@@ -304,6 +312,7 @@ def run_lse(evaluate, grid: Grid, metrics: list[Metric], *, prior: list[dict],
     """evaluate(point) → cell（內建快取）。prior＝warm start 觀測（別的 run 測過、條件相同）。
     own_cells() → 本 run 目前所有已測格（觀測格式）。回傳最後一次的摘要。"""
     n_init = int(cfg["n_init"])
+    min_obs = int(cfg.get("min_obs", 0) or 0)
     max_cells = int(cfg["max_cells"])
     eps = float(cfg["ambiguity_eps"])
     beta = float(cfg["beta"])
@@ -335,10 +344,17 @@ def run_lse(evaluate, grid: Grid, metrics: list[Metric], *, prior: list[dict],
             log(f"LSE：觀測 {len(obs)}（本 run {len(own)}）→ 帶內 {n_in}、帶外 {n_out}、未定 {n_und}，"
                 f"最大歧義度 {top_a:.3f}")
             if idx is None or top_a <= eps:
-                log(f"LSE：最大歧義度 {top_a:.3f} ≤ {eps}，分類完成")
-                summary["stop"] = "converged"
-                break
-            reason = f"歧義度 {dec.ambiguity[idx]:.3f}"
+                if len(obs) >= min_obs:
+                    log(f"LSE：最大歧義度 {top_a:.3f} ≤ {eps}，分類完成")
+                    summary["stop"] = "converged"
+                    break
+                # 觀測太少時 GP 的 σ_f 容易估得過小，整張網格被過早判定（例：非單調的指標，初始點
+                # 剛好沒落在高點附近）。不收斂，改測最遠點，直到觀測數達 min_obs。
+                idx = farthest_point(grid, [(o["k"], o["m"], o.get("s")) for o in obs])
+                reason = f"補探索（歧義度已低，但觀測 {len(obs)} < min_obs {min_obs}）"
+                dec = None
+            else:
+                reason = f"歧義度 {dec.ambiguity[idx]:.3f}"
         if idx is None or grid.points[idx] in measured:
             log("LSE：沒有可測的未測格，停止")
             summary["stop"] = "exhausted"

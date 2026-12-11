@@ -289,7 +289,14 @@ class VectorConfig(PruneV2Config):
 
 # prune_v3 / vector_v3 共用的 LSE 搜尋參數（見 lse_search.py / prune_v3_search.py）
 _LSE_DEFAULTS = {
-    # 安全帶：翻轉率 ≥ flip_low 且 崩壞率（auto_collapse/n）< collapse_high（崩壞率 ≥ 門檻＝崩壞過多，與 pick_best 同語意）；都用原始比例、不扣基準
+    # 預測值（GP 擬合、判帶內外的量）：
+    #   raw  兩個 GP：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high
+    #   sub  一個 GP：(翻轉−崩壞)/n ≥ target_low（比例，0~1）
+    #   div  一個 GP：翻轉/(崩壞+1) ≥ target_low（比值，0~n）
+    "predict_target":  "raw",
+    "target_low":      0.0,     # sub / div 的門檻（必填 > 0）
+    "flip_floor":      0.0,     # sub / div 選配：翻轉率下限（> 0 會另開一個翻轉 GP）
+    # raw 的安全帶：翻轉率 ≥ flip_low 且 崩壞率（auto_collapse/n）< collapse_high（崩壞率 ≥ 門檻＝崩壞過多，與 pick_best 同語意）；都用原始比例、不扣基準
     "flip_low":        0.6,
     "collapse_high":   0.15,
     # 候選網格：K 對數刻度 [k_min_ratio, k_max_ratio]×總神經元；M 線性 [0, m_max_ratio]×總神經元；
@@ -303,12 +310,14 @@ _LSE_DEFAULTS = {
     # 單調方向（k+ / m- / s+ 逗號分隔）：沒列的維度方向未知，交給 GP 學、支配比較時要相等才可比
     "mono_flips":      "k+",
     "mono_collapse":   "k+",
+    "mono_target":     "",      # sub / div 預測值的單調方向（預設未知：K 增加時翻轉與崩壞都升，方向不定）
     "mono_margin":     4,       # 單調硬界的雜訊邊際（次數；n=50 時 ≈ 一個標準差多）
     "beta":            2.0,     # GP 區間 μ ± β·σ
     "n_init":          8,       # 觀測（含 warm start）少於此數時用最遠點初始設計
+    "min_obs":         20,      # 觀測（含 warm start）未達此數前不因「歧義度已低」而停，改測最遠點
     "max_cells":       60,      # 本 run 最多實測幾格
     "ambiguity_eps":   0.02,    # 最大歧義度 ≤ 此值即停（比例單位；0.02 = 1/50）
-    "pick_rule":       "clean", # final：clean＝過門檻格中乾淨翻轉最多；min_k＝K 最小
+    "pick_rule":       "auto",  # final：auto＝跟 predict_target（raw/sub→clean、div→ratio）；clean＝翻轉−崩壞最多；ratio＝翻轉/(崩壞+1) 最高；min_k＝K 最小
     "warm_start_runs": "",      # 逗號分隔的 run_id：條件相同的格子直接當觀測
 }
 

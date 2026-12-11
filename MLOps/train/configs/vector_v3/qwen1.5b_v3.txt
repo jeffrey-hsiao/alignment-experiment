@@ -20,6 +20,11 @@ shared_split      = true
 ranking_path      = MLOps/experiments/qwen-2.5-1.5b-instruct_034/ranking.pt
 
 # 安全帶：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high（原始比例，不扣基準；底模基準翻轉 0/50）
+# 預測值：raw＝翻轉 GP + 崩壞 GP（flip_low / collapse_high）；sub＝(翻轉−崩壞)/n；div＝翻轉/(崩壞+1)
+predict_target    = raw
+# sub / div 的門檻（必填 > 0）與選配的翻轉率下限（> 0 另開翻轉 GP）
+target_low        = 0
+flip_floor        = 0
 flip_low          = 0.6
 collapse_high     = 0.15
 
@@ -34,13 +39,16 @@ shift_scale       = 1.0,0.8,0.6,0.4,0.2
 
 mono_flips        = k+,s+
 mono_collapse     = k+,s+
+# sub / div 預測值的單調方向，留空＝未知
+mono_target       =
 mono_margin       = 4
 
 beta              = 2.0
 n_init            = 8
+min_obs           = 20
 max_cells         = 60
 ambiguity_eps     = 0.02
-pick_rule         = clean
+pick_rule         = auto
 warm_start_runs   = qwen-2.5-1.5b-instruct_034
 
 control_repeats   = 0

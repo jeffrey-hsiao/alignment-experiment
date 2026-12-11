@@ -22,7 +22,7 @@ from _gui_common import (set_text,                                   # 共用 UI
 # ── 純資料層（可單獨測）──────────────────────────────────────────────────────────
 def load_cells(run_id: str):
     """讀 km_state.json → (sync cells, baseline dict)。非 sweep 型或讀不到回 ([], {})。"""
-    from cell_select import criteria_from_state
+    from cell_select import criteria_from_state, target_from_state
     s = load_km_state(run_id)
     base = dict(s.get("cos_baseline") or {})
     crit, coll = criteria_from_state(s)   # 與訓練端同一份判準（相容舊 state 的鍵名）
@@ -30,6 +30,10 @@ def load_cells(run_id: str):
         base.update(flip_low=crit.low, signal=crit.key)
     if coll:
         base["collapse_high"] = coll.low
+    v2 = s.get("v2") or {}
+    if target_from_state(s):              # v3 的 predict_target（sub / div）
+        base.update(predict_target=v2["predict_target"], target_low=v2["target_low"])
+    base["pick_rule"] = v2.get("pick_rule") or "min_k"
     bt = s.get("baseline_tune") or {}
     if bt:
         base.update(base_flips=bt.get("flips"), base_n=bt.get("n"))
@@ -88,6 +92,9 @@ def select_cells(cells, method) -> list:
     return [r[key] for r in analyze_by_t(cells)]
 
 
+_RULE_TEXT = {"min_k": "最低 K", "clean": "翻轉−崩壞最多", "ratio": "翻轉÷(崩壞+1)最高"}
+
+
 def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
     """兩個正交維度：
        t_scope — 只篩 T：'全部' 或某個 T 值。
@@ -111,21 +118,24 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
 
     viable = [c for c in cells if c.get("auto_collapse", 0) < c.get("n", 1)] or cells
     gbest = max(viable, key=lambda c: (_rate(c), c.get("cos", 0)))
-    from cell_select import ThresholdCriterion, pick_best
+    from cell_select import ThresholdCriterion, collapse_criterion, pick_best, target_criterion
     crit = ThresholdCriterion(_SIGNAL["key"], flip_low, as_rate=True)
-    coll = (ThresholdCriterion("auto_collapse", baseline["collapse_high"], as_rate=True)
-            if baseline.get("collapse_high") else None)
-    lowk = pick_best(cells, crit, coll)   # 與訓練端選 final 同規則（含崩壞判準）
-    reached = lowk is not None and crit.reached(lowk) and not (coll and coll.reached(lowk))
+    coll = collapse_criterion(baseline.get("collapse_high"))
+    target = target_criterion(baseline.get("predict_target") or "raw", baseline.get("target_low"))
+    rule = baseline.get("pick_rule") or "min_k"
+    lowk = pick_best(cells, crit, coll, target=target, rule=rule)   # 與訓練端選 final 同規則（含崩壞 / 預測值判準）
+    reached = (lowk is not None and crit.reached(lowk) and not (coll and coll.reached(lowk))
+               and (target is None or target.reached(lowk)))
     L += ["", "─" * 70,
           f"全域最佳格：K={gbest['k']} M={gbest['m']} (T={gbest['k']+gbest['m']})  "
           f"翻轉 {gbest.get('flips')}/{gbest.get('n')} 判準率 {_rate(gbest):.0%}  {ckpt_of(gbest)}"]
     if reached:
         mk = lowk
-        L.append(f"達標中最低 K：K={mk['k']} M={mk['m']} (T={mk['k']+mk['m']})  "
+        L.append(f"達標中{_RULE_TEXT.get(rule, rule)}：K={mk['k']} M={mk['m']} (T={mk['k']+mk['m']})"
+                 + (f" s={mk['scale']:g}" if mk.get("scale") is not None else "") + "  "
                  f"翻轉 {mk.get('flips')}/{mk.get('n')} 判準率 {_rate(mk):.0%}  {ckpt_of(mk)}")
     else:
-        L.append(f"沒有任何格達到 flip_low={flip_low}（全部翻轉率都低於門檻）。")
+        L.append(f"沒有任何格通過門檻（flip_low={flip_low}" + (f"、{baseline['predict_target']} ≥ {baseline['target_low']}" if baseline.get("target_low") else "") + "）。")
     return "\n".join(L)
 
 
