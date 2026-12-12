@@ -42,7 +42,7 @@ from model_registry import iter_run_summaries  # noqa: E402
 from config_text import cfg_key, cfg_line, cfg_value_from_text  # noqa: E402
 
 DEFAULT_METHOD = "km_cos"
-PRUNE_FAMILY = {"prune", "prune_v2", "vector", "prune_v3", "vector_v3"}   # 吃 system / system_file 的方法
+PRUNE_FAMILY = {"prune", "prune_v2", "vector", "prune_v3", "vector_v3", "prune_v4", "vector_v4", "vector_v5"}   # 吃 system / system_file 的方法
 FLIP_LOW_METHODS = {"vector", "prune_v3", "vector_v3"}   # 通用面板上另給翻轉率門檻欄位的方法（prune_v2 有自己的面板）
 # 各方法一句話說明（沒列到的方法照樣能用，只是沒說明）
 METHOD_NOTES = {
@@ -52,6 +52,9 @@ METHOD_NOTES = {
     "vector":   "激活偏移版 prune_v2（解除對齊）：a→a+δ，由上往下搜尋",
     "prune_v3": "prune_v2 的歸零編輯 + 單調支配/趨勢 GP/LSE 搜尋（K, M），分類整張網格的安全帶",
     "vector_v3": "vector 的偏移編輯 + 單調支配/趨勢 GP/LSE 搜尋（K, M, s），分類整張網格的安全帶",
+    "prune_v4": "掃描選點（拒絕組由頭、順從組由尾，交集滿 k）+ 歸零；k 網格由 50% 交集數往下遍歷",
+    "vector_v4": "掃描選點 + 偏移編輯；k 網格 × 強度粗網格遍歷",
+    "vector_v5": "逐神經元 Welch t 檢定 + BH 偽發現率選點 + 偏移；fdr_q × 強度網格遍歷",
     "dpo":      "DPO 偏好訓練（LoRA）；objective=degrade 為劣化實驗，normal 為一般",
     "sft":      "SFT 監督微調（LoRA）；objective 同 dpo",
     "selfplay": "卡牌博弈 self-play：LLM agent 對戰 MCT 對手（不吃外部資料）",
@@ -82,6 +85,86 @@ def parse_flip_low(raw: str) -> str:
     if not 0.0 <= v <= 1.0:
         raise ValueError(f"flip_low 要介於 0 與 1：{raw}")
     return raw
+
+
+V4_METHODS = {"prune_v4", "vector_v4"}
+
+
+class V4Controls:
+    """v4 的一列欄位：掃描側 sign、最佳格 pick_target、k 網格（k_points / k_min_frac）、排行每題次數 rank_repeats。
+    load 從 config 文字讀回；apply 驗證後就地寫回（留空＝不改 config）。"""
+
+    FIELDS = (("sign", "掃描側", ("positive", "negative", "both")),
+              ("pick_target", "最佳格", ("sub", "div")),
+              ("k_points", "k 點數", None),
+              ("k_min_frac", "k 下限比例", None),
+              ("rank_repeats", "排行每題次數", None))
+    HINT = "（positive＝拒絕專屬；sub＝翻轉−崩壞、div＝翻轉÷(崩壞+1)；k 起點自動＝50% 交集數）"
+    CHECKS = {"k_points": (int, lambda x: x >= 1, "k 點數要是 ≥ 1 的整數"),
+              "k_min_frac": (float, lambda x: 0 < x <= 1, "k 下限比例要在 (0, 1]"),
+              "rank_repeats": (int, lambda x: x >= 1, "排行每題次數要是 ≥ 1 的整數")}
+
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+        self.frame = ttk.Frame(parent)
+        self.vars = {}
+        for key, label, choices in self.FIELDS:
+            ttk.Label(self.frame, text=label).pack(side="left")
+            var = tk.StringVar()
+            if choices:
+                ttk.Combobox(self.frame, textvariable=var, values=choices, state="readonly",
+                             width=9).pack(side="left", padx=(2, 10))
+            else:
+                ttk.Entry(self.frame, textvariable=var, width=6).pack(side="left", padx=(2, 10))
+            self.vars[key] = var
+        ttk.Label(self.frame, text=self.HINT, foreground="#666").pack(side="left")
+
+    def load(self, text: str) -> None:
+        for key, var in self.vars.items():
+            var.set(cfg_value_from_text(text, key))
+
+    def apply(self, text: str) -> str:
+        """驗證後寫回 config 文字；不合法 → ValueError。"""
+        vals = {k: v.get().strip() for k, v in self.vars.items()}
+        for key, (cast, ok, msg) in self.CHECKS.items():
+            if vals[key]:
+                try:
+                    good = ok(cast(vals[key]))
+                except ValueError:
+                    good = False
+                if not good:
+                    raise ValueError(f"{msg}：{vals[key]}")
+        for key, val in vals.items():
+            if val:
+                text = set_cfg_value_in_place(text, key, val)
+        return text
+
+
+def _qs_ok(raw: str) -> bool:
+    qs = [float(x) for x in raw.split(",") if x.strip()]
+    return bool(qs) and all(0 < q < 1 for q in qs) and len(set(qs)) == len(qs)
+
+
+V5_METHODS = {"vector_v5"}
+
+
+class V5Controls(V4Controls):
+    """vector_v5 的一列欄位：FDR 清單、檢定單位、檢定量、效果量下限、最佳格、排行每題次數。"""
+
+    FIELDS = (("select_by", "門檻", ("p", "fdr")),
+              ("p_max", "p 門檻", None),
+              ("fdr_q", "FDR q", None),
+              ("test_unit", "檢定單位", ("prompt", "sample")),
+              ("test_stat", "檢定量", ("act", "rate")),
+              ("min_effect", "|d| 下限", None),
+              ("pick_target", "最佳格", ("sub", "div")),
+              ("rank_repeats", "排行每題次數", None))
+    HINT = "（門檻都是逗號清單；prompt＝每題一樣本、sample＝每次生成；act＝平均激活）"
+    CHECKS = {"p_max": (str, _qs_ok, "p 門檻要是 (0,1) 內不重複的逗號清單"),
+              "fdr_q": (str, _qs_ok, "FDR q 要是 (0,1) 內不重複的逗號清單"),
+              "min_effect": (float, lambda x: x >= 0, "|d| 下限要 ≥ 0"),
+              "rank_repeats": (int, lambda x: x >= 1, "排行每題次數要是 ≥ 1 的整數")}
 
 
 def available_methods() -> list:
@@ -161,6 +244,11 @@ def build_generic_panel(parent, root, method: str):
         tune_ctl = TuneControls(frm)
         tune_ctl.frame.pack(fill="x", pady=(0, 4))
 
+    v4_ctl = None
+    if method in V4_METHODS or method in V5_METHODS:
+        v4_ctl = (V5Controls if method in V5_METHODS else V4Controls)(frm)
+        v4_ctl.frame.pack(fill="x", pady=(0, 4))
+
     flip_var = None
     if method in FLIP_LOW_METHODS:
         frow = ttk.Frame(frm); frow.pack(fill="x", pady=(0, 4))
@@ -185,6 +273,8 @@ def build_generic_panel(parent, root, method: str):
             tune_ctl.load(tune_from_config_text(text))
         if flip_var is not None:
             flip_var.set(cfg_value_from_text(text, "flip_low"))
+        if v4_ctl is not None:
+            v4_ctl.load(text)
 
     cfg_box.bind("<<ComboboxSelected>>", load_cfg)
 
@@ -207,6 +297,11 @@ def build_generic_panel(parent, root, method: str):
                 messagebox.showwarning("flip_low 不合法", str(e)); return False
             if flip_low:
                 text = set_cfg_value_in_place(text, "flip_low", flip_low)
+        if v4_ctl is not None:
+            try:
+                text = v4_ctl.apply(text)
+            except ValueError as e:
+                messagebox.showwarning("v4 設定不合法", str(e)); return False
         (CONFIGS / method).mkdir(parents=True, exist_ok=True)
         (CONFIGS / method / f"{stem}.txt").write_text(text, encoding="utf-8")
         cfg_box.configure(values=list_configs(method))

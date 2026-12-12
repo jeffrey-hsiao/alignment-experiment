@@ -28,16 +28,22 @@ warm_start_runs：別的 run 已測過的格子直接當觀測（不重測），
 import json
 
 from cell_select import ThresholdCriterion, collapse_criterion, pick_best, sync_cells, target_criterion
-from lse_search import Metric, build_grid, parse_mono, run_lse
+from lse_search import Metric, build_grid, parse_mono, resolve_eps, run_lse, run_samples
 from model_registry import EXPERIMENTS_DIR, load_km_state, read_summary
 from prune_search import KmSearchError
 from prune_v2_search import PruneV2Runner
 from prune_vector import VectorRunner
 
 # warm start 必須相同的設定（run_summary 的 hyperparams）
-_WARM_KEYS = ("model_name", "judge", "gen_max_tokens", "group_source", "tune_mode", "tune_samples",
+# tune_samples 不在內：抽樣模式下題數不同（粗搜 50 / 細搜 200）只影響雜訊大小，GP 依每格 n 加權；
+# 改比對題庫 tune_pool（抽的是同一批題、同一套採樣設定）。同一點的多筆觀測抽樣重疊，run_lse 只留一筆
+# （本 run 優先，否則題數最多者）
+_WARM_KEYS = ("model_name", "judge", "gen_max_tokens", "group_source", "tune_mode",
               "seeds", "system", "system_file", "split_seed", "shared_split", "rank_ratio",
               "tune_ratio", "sign", "reverse_type", "n_steps")
+
+
+_WIN_KEYS = ("win_k_min_ratio", "win_k_max_ratio", "win_m_min_ratio", "win_m_max_ratio", "win_scale")
 
 
 class _RatioMargin(ThresholdCriterion):
@@ -135,8 +141,11 @@ class LseSearchMixin:
                                     f"不同（只接受 {', '.join(self.WARM_METHODS)}）")
             hp = summ.get("hyperparams") or {}
             diff = [k for k in _WARM_KEYS if str(hp.get(k, "")) != str(self.cfg.get(k, ""))]
-            if other.get("prompts", {}).get("tune") != mine_tune:
-                diff.append("tune 抽樣清單")
+            if str(self.cfg.get("tune_mode", "each")) == "sample":
+                if other.get("prompts", {}).get("tune_pool") != self.state["prompts"].get("tune_pool"):
+                    diff.append("tune 題庫（tune_pool）")
+            elif other.get("prompts", {}).get("tune") != mine_tune:
+                diff.append("tune 題目清單")
             # 選點完全由排行決定：排行不同，同一個 (K, M) 選到的神經元就不同
             if not (d / "ranking.pt").exists() or _sha(d / "ranking.pt") != _sha(self.exp_dir / "ranking.pt"):
                 diff.append("神經元排行 ranking.pt（設 ranking_path 指向它的 ranking.pt 即可共用）")
@@ -151,7 +160,8 @@ class LseSearchMixin:
                 cells = [c for c in cells if c["s"] == scales[0]]
             else:                       # 強度是連續維度：範圍內的格子都能當觀測
                 cells = [c for c in cells if c["s"] is not None and min(scales) <= c["s"] <= max(scales)]
-            print(f"warm start：{rid} 帶入 {len(cells)} 格觀測", flush=True)
+            ns = sorted({c["n"] for c in cells})
+            print(f"warm start：{rid} 帶入 {len(cells)} 格觀測（每格題數 {ns}）", flush=True)
             out += cells
         return out
 
@@ -176,19 +186,23 @@ class LseSearchMixin:
         self.state["v3"] = {
             "grid": {"active": list(grid.active), "n_points": len(grid.points),
                      "k_range": list(grid.k_range), "m_max": grid.m_max,
-                     "scales": scales, "t_max_ratio": float(self.cfg.get("t_max_ratio", 1.0) or 1.0)},
+                     "scales": scales, "t_max_ratio": float(self.cfg.get("t_max_ratio", 1.0) or 1.0),
+                     "window": {k: self.cfg.get(k, "") for k in _WIN_KEYS}},
             "metrics": [{"name": m.name, "key": m.key, "h": m.h, "want": m.want,
                          "signs": dict(zip(grid.active, m.signs))} for m in metrics],
             "warm_start": {"runs": str(self.cfg.get("warm_start_runs", "") or ""), "n_obs": len(prior)},
-            "params": {**{k: self.cfg[k] for k in ("n_init", "min_obs", "max_cells", "ambiguity_eps", "beta",
-                                                    "mono_margin")}, "pick_rule": rule},
+            "params": {**{k: self.cfg[k] for k in ("n_init", "min_obs", "max_cells", "beta", "mono_margin")},
+                       "ambiguity_eps": resolve_eps(self.cfg), "pick_rule": rule,
+                       "remeasure_top": int(self.cfg.get("remeasure_top", 0) or 0)},
             "rounds": self.state.get("v3", {}).get("rounds", []),
         }
         self.state["bounds"] = {"source": self.METHOD, "start_k": int(grid.k_range[1]), "end_m": int(grid.m_max)}
         self._save_state()
         print(f"{self.METHOD}：總神經元 {total}，候選網格 {len(grid.points)} 格（維度 {', '.join(grid.active)}；"
-              f"K {int(grid.k_range[0])}~{int(grid.k_range[1])} 對數、M 0~{int(grid.m_max)}"
-              + (f"、s {scales}" if scales else "") + f"），預測值 {self._target()}：" + self._band_text(flip, collapse, target)
+              f"K {min(p[0] for p in grid.points)}~{max(p[0] for p in grid.points)} 對數、"
+              f"M {min(p[1] for p in grid.points)}~{max(p[1] for p in grid.points)}"
+              + (f"、s {sorted({p[2] for p in grid.points})}" if scales else "")
+              + ("（視窗）" if any(str(self.cfg.get(k, "") or "").strip() for k in _WIN_KEYS) else "") + f"），預測值 {self._target()}：" + self._band_text(flip, collapse, target)
               + f"；GP {', '.join(m.name for m in metrics)}；選格 {rule}", flush=True)
 
         def evaluate(point):
@@ -203,6 +217,7 @@ class LseSearchMixin:
             self.state["v3"]["rounds"].append({"after_cells": summary["n_own"], **summary})
             self._save_state()
 
+        self._remeasure(prior, target, evaluate)
         result = run_lse(evaluate, grid, metrics, prior=prior, own_cells=self._own_obs, cfg=self.cfg,
                          log=lambda s: print(s, flush=True), on_round=on_round)
         self.state["v3"]["result"] = result
@@ -228,6 +243,41 @@ class LseSearchMixin:
 
         self._end_train(fake_args)
         self._print_summary()
+
+    def _remeasure(self, prior: list[dict], target, evaluate) -> None:
+        """remeasure_top＝N：warm start 裡題數比本 run 少（粗搜）的格子，依預測值（raw 用翻轉−崩壞）
+        取最高 N 個點，先用本 run 的題數重測再進 LSE。粗搜挑最高的格子帶贏家詛咒（同一批雜訊下
+        挑最大值會偏高）。重測的抽樣包含粗搜那批（同題庫同種子，粗搜是前段），不是獨立觀測，所以
+        重測後該點只用本 run 的數據、粗搜那筆排除（run_lse 的去重）。算在 max_cells 內。"""
+        n_top = int(self.cfg.get("remeasure_top", 0) or 0)
+        if n_top <= 0:
+            return
+        n_run = run_samples(self.cfg)
+        if n_run <= 0:
+            raise KmSearchError("remeasure_top 需要 tune_mode = sample（each 模式重測結果不變）")
+        value = target.value if target is not None else (lambda o: (o["flips"] - o["auto_collapse"]) / o["n"])
+        # 已用不少於本 run 題數測過的點（別的 warm start run、或本 run 接續前已重測）不再重測：種子固定，結果相同
+        done = {(o["k"], o["m"], o.get("s")) for o in prior + self._own_obs() if int(o["n"]) >= n_run}
+        picks, seen = [], set()
+        for o in sorted((o for o in prior if int(o["n"]) < n_run), key=lambda o: -value(o)):
+            key = (o["k"], o["m"], o.get("s"))
+            if key not in seen:
+                seen.add(key)
+                picks.append((key, o))
+            if len(picks) >= n_top:
+                break
+        max_cells = int(self.cfg["max_cells"])
+        print(f"粗搜重測：warm start 預測值最高的 {len(picks)} 格改用 {n_run} 抽重測", flush=True)
+        for (k, m, s), o in picks:
+            if (k, m, s) in done:      # 名額照算（接續時不會多挑），但不重測
+                print(f"粗搜重測：K={k} M={m}" + (f" s={s:g}" if s is not None else "") + " 已有足量觀測，略過", flush=True)
+                continue
+            if len(self._own_obs()) >= max_cells:
+                print(f"粗搜重測：已達格數上限 {max_cells}，其餘略過", flush=True)
+                break
+            print(f"粗搜重測：K={k} M={m}" + (f" s={s:g}" if s is not None else "")
+                  + f"（粗搜 {o['flips']}/{o['auto_collapse']}/{o['n']}，值 {value(o):.3f}）", flush=True)
+            evaluate((k, m, s))
 
     @staticmethod
     def _band_text(flip, collapse, target) -> str:

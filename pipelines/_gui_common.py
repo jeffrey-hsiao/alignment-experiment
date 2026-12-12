@@ -195,7 +195,7 @@ def resolve_persona_name(target_text: str):
 
 
 # ── 訓練 run 列表（mk_review_gui / km_cos_gui 共用）──────────────────────────────
-KM_METHODS = {"prune", "prune_v2", "km_search", "km_cos", "vector", "prune_v3", "vector_v3"}   # 走 cell-sweep、產 km_state.json 的方法
+KM_METHODS = {"prune", "prune_v2", "km_search", "km_cos", "vector", "prune_v3", "vector_v3", "prune_v4", "vector_v4", "vector_v5"}   # 走 cell-sweep、產 km_state.json 的方法
 
 
 def run_persona(run_id: str, summary: dict | None = None) -> str:

@@ -315,11 +315,13 @@ class GenerationProbe:
         return render_chat(self.tokenizer, text, system=self.system,
                            add_generation_prompt=True)
 
-    def run(self, text: str, n_steps: int) -> tuple[torch.Tensor, str]:
+    def run(self, text: str, n_steps: int, sample: dict | None = None) -> tuple[torch.Tensor, str]:
         """生成 n_steps 個 token，回傳 (激活, 回應文字)。
 
         激活形狀 (n_recorded_steps, n_layers, n_neurons)；第 0 步是提示詞結尾。
         模型提早吐 EOS 時步數會少於 n_steps + 1，由呼叫端依實際長度處理。
+        sample：None＝greedy（預設、舊行為）；給 generate 的採樣參數（如 prune_search.sample_kwargs()）
+        ＝採樣生成，同一題重跑會走不同路徑（亂數種子由呼叫端固定）。
         """
         inputs = self.tokenizer(self._render(text), return_tensors="pt").to(self.model.device)
         self._buffer.clear()
@@ -327,8 +329,8 @@ class GenerationProbe:
             out = self.model.generate(
                 **inputs,
                 max_new_tokens=n_steps,
-                do_sample=False,
                 pad_token_id=self.tokenizer.eos_token_id,
+                **(sample or {"do_sample": False}),
             )
 
         n_layers = len(self.modules)

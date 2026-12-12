@@ -30,6 +30,12 @@ k_points        = 24
 m_max_ratio     = 0.28
 m_points        = 15
 t_max_ratio     = 0.56
+# 候選視窗（選填，空＝整個搜尋空間）：只在視窗內放候選格，用來在前代最佳點附近加密；
+# 上面的範圍仍是 GP 座標基準，視窗外的 warm start 格照樣進 GP
+win_k_min_ratio =
+win_k_max_ratio =
+win_m_min_ratio =
+win_m_max_ratio =
 
 # ── 方向性：單調維度（沒列的維度交給 GP、支配比較時須相等）──
 mono_flips      = k+
@@ -43,6 +49,9 @@ beta            = 2.0
 n_init          = 8
 min_obs         = 20
 max_cells       = 60
-ambiguity_eps   = 0.02
+# auto＝一格題數的解析度 1/tune_samples（50 抽 0.02、200 抽 0.005）
+ambiguity_eps   = auto
+# 粗搜重測：warm start 裡題數較少的格子，取預測值最高 N 個先用本 run 題數重測（算在 max_cells 內）
+remeasure_top   = 0
 pick_rule       = auto
 warm_start_runs =

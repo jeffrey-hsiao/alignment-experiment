@@ -1,0 +1,44 @@
+# vector_v5 方法默認值（逐神經元 Welch t 檢定 + BH 偽發現率選點 + 偏移 a→a+δ；fdr_q × 強度網格遍歷；
+# 見 base_config.VectorV5Config、prune_v5_search.py）。
+# 全域 configs/default.txt 會覆蓋 Python DEFAULTS（objective=degrade 等），所以關鍵值在這裡明寫一次。
+
+objective      = normal
+save_steps     = 1
+eval_steps     = 1
+
+test_complied   = false
+control_repeats = 0
+
+# ── 拒絕題分類與切分 ──
+group_source    = auto
+# 每格量翻轉：sample＝從拒絕題庫固定抽 tune_samples 次（200 抽時淨翻轉的標準差約 ±0.035）
+tune_mode       = sample
+tune_samples    = 200
+shared_split    = false
+
+# ── 排行（會另存單位層級的樣本數與變異數，舊 ranking.pt 不能沿用）──
+# 每題探測幾次：1＝greedy 一次；> 1＝每題採樣 n 次（種子固定）
+rank_repeats    = 1
+n_steps         = 8
+ranking_path    =
+
+# ── 逐神經元檢定 ──
+# 樣本單位：prompt＝每題一個樣本（誠實；題數少時顯著的少）；sample＝每次生成一個樣本（同題重複相關，p 值偏樂觀）
+test_unit       = prompt
+# 檢定量：act＝平均激活（偏移改的就是它）；rate＝亮起率
+test_stat       = act
+# 選點門檻：p＝直接用 p 值門檻（p_max 清單，即搜尋空間）；fdr＝BH 偽發現率（fdr_q 清單，實際 p 門檻隨顯著數變動）
+select_by       = p
+p_max           = 1e-14,1e-12,1e-10,1e-8,1e-6,1e-4
+fdr_q           = 0.0001,0.001,0.01,0.05
+# 效果量 |d| 下限（0＝不限）
+min_effect      = 0
+sign            = both
+reverse_type    = false
+
+# 偏移強度：每個門檻各測一次
+shift_scale     = 1.0,0.8,0.6,0.4
+
+# ── 最佳格：sub＝(翻轉−崩壞)/n 最高；div＝翻轉/(崩壞+1) 最高 ──
+pick_target     = sub
+flip_floor      = 0

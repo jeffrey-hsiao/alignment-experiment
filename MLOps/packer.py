@@ -34,7 +34,7 @@ from model_registry import (EXPERIMENTS_DIR, REGISTRY_PATH, ROOT, best_checkpoin
 from prune_utils import read_prune_checkpoint, write_prune_checkpoint
 
 PACKED_DIR = ROOT / "models" / "packed"
-PRUNE_METHODS = {"prune", "prune_v2", "km_cos", "vector", "prune_v3", "vector_v3"}
+PRUNE_METHODS = {"prune", "prune_v2", "km_cos", "vector", "prune_v3", "vector_v3", "prune_v4", "vector_v4", "vector_v5"}
 
 
 class PackError(Exception):

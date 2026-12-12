@@ -652,12 +652,14 @@ def cmd_continuetrain(args):
             print(f"自動包裝失敗：{e}")
             return
     if packed_entry:
-        # 底模換成封包模型 → 生成衍生 config（只改 model_name），讓 config / config.txt /
+        # 底模換成封包模型 → 生成衍生 config（改 model_name），讓 config / config.txt /
         # summary 都記錄真正的底模；resume / retrain 讀回來自然正確，不靠執行期 overrides。
+        # ranking_path 一併清空：來源 config 釘的排行是上一代模型量的，換了底模就不能沿用。
         src_config = config_name
         config_name, config_path = _derive_config(method, config_name, config_path,
-                                                  {"model_name": packed_entry["name"]})
-        print(f"衍生 config：{config_name}（源 {src_config}，model_name → {packed_entry['name']}）")
+                                                  {"model_name": packed_entry["name"], "ranking_path": ""})
+        print(f"衍生 config：{config_name}（源 {src_config}，model_name → {packed_entry['name']}，"
+              "ranking_path 清空＝在新底模上重建排行）")
 
     date_str = datetime.now().strftime("%Y%m%d")
     run_id  = _next_run_id(source_run_id)   # 鏈式：從來源 run 衍生

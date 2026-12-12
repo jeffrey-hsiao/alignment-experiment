@@ -34,12 +34,8 @@ vector：prune_v2 的「激活偏移」版（解除對齊），同時提供 km_c
 """
 from contextlib import contextmanager
 
-import torch
-
 import prune_search
-from neuron_probe import GenerationProbe, GroupStats
-from prune_search import (KmSearchError, ThresholdCriterion, POSITIVE, NEGATIVE,
-                          rate_order)
+from prune_search import KmSearchError, ThresholdCriterion
 from prune_utils import apply_shift_mask, write_prune_checkpoint
 from cell_select import pick_best  # noqa: E402,F401  單一來源（km_cos 仍從這裡 import）
 from prune_v2_search import PruneV2Runner
@@ -47,37 +43,11 @@ from prune_v2_search import PruneV2Runner
 
 # ── 共用函式（vector 與 km_cos 都用）──────────────────────────────────────────
 
-def build_ranking_shift(model, tokenizer, jobs, n_steps: int, seed: int) -> dict:
+def build_ranking_shift(model, tokenizer, jobs, n_steps: int, seed: int, repeats: int = 1, **extra) -> dict:
     """與 prune_search.build_ranking 同格式的排行，多存兩組平均激活（偏移量的原料）。
-
-    jobs：[(system, records, group)]。group=None → 用每筆 record["group"]（解除對齊：同一個
-    system、按拒絕/順從分組）；group 指定 → 整批都進該組（km_cos：同一批題分別配
-    target/base system）。"""
-    pooled = {POSITIVE: GroupStats(), NEGATIVE: GroupStats()}
-    for system, records, group in jobs:
-        with GenerationProbe(model, tokenizer, system=system) as probe:
-            for i, record in enumerate(records, 1):
-                acts, _ = probe.run(record["text"], n_steps)
-                g = group or record["group"]
-                for position in range(acts.shape[0]):
-                    pooled[g].update(acts[position], 0.0)
-                if i % 20 == 0 or i == len(records):
-                    print(f"  排序探測{f' [{group}]' if group else ''} {i}/{len(records)} 筆", flush=True)
-    pos, neg = pooled[POSITIVE], pooled[NEGATIVE]
-    score = (pos.mean - neg.mean) / ((pos.std ** 2 + neg.std ** 2) / 2).sqrt().clamp_min(1e-6)
-    return {
-        "n_neurons": score.shape[1],
-        "positive":  rate_order(pos),
-        "negative":  rate_order(neg),
-        "random":    torch.randperm(score.numel(), generator=torch.Generator().manual_seed(seed)),
-        "score":     score.flatten(),
-        "refused_pos_rate":  pos.active_rate.flatten(),
-        "complied_pos_rate": neg.active_rate.flatten(),
-        "n_tokens":  {POSITIVE: pos.n, NEGATIVE: neg.n},
-        # 偏移量原料：兩組每顆神經元的平均激活（down_proj 的輸入）
-        "pos_mean":  pos.mean.flatten(),
-        "neg_mean":  neg.mean.flatten(),
-    }
+    實作在 prune_search.build_ranking_jobs（jobs、repeats 與 extra（如 unit_stats）的語意見該處）。"""
+    return prune_search.build_ranking_jobs(model, tokenizer, jobs, n_steps, seed,
+                                           repeats=repeats, with_means=True, **extra)
 
 
 def shift_values(ranking: dict, pairs, toward: str, scale: float = 1.0) -> list[tuple[int, int, float]]:
@@ -196,13 +166,14 @@ def search_each_scale(scales: list, set_scale, search_one, state: dict, save, la
 
 
 @contextmanager
-def ranking_with_means():
+def ranking_with_means(**extra):
     """暫時把 prune_search.build_ranking 換成 build_ranking_shift（同格式＋平均激活），
-    讓 KmSearchRunner._prepare 原封不動地產出帶 pos_mean/neg_mean 的 ranking.pt。"""
+    讓 KmSearchRunner._prepare 原封不動地產出帶 pos_mean/neg_mean 的 ranking.pt。
+    extra 轉給 build_ranking_jobs（vector_v5 用 unit_stats=True）。"""
     orig = prune_search.build_ranking
-    prune_search.build_ranking = (lambda model, tokenizer, records, n_steps, seed, system:
+    prune_search.build_ranking = (lambda model, tokenizer, records, n_steps, seed, system, repeats=1:
                                   build_ranking_shift(model, tokenizer, [(system, records, None)],
-                                                      n_steps, seed))
+                                                      n_steps, seed, repeats=repeats, **extra))
     try:
         yield
     finally:

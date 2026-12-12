@@ -2,7 +2,7 @@
 pipelines/mk_review_gui.py
 
 mk 系列（prune / prune_v2 / km_search / km_cos / vector）的「成績查看器」GUI。選一個 run，按
-T=K+M 看格子，每格附 checkpoint 名稱（可直接 `python run.py chat <run_id> checkpoint-N`
+T=K+M 看格子（v4 沒有 M：改成依強度篩選、列出預測值 ± 標準差與雜訊內的候選格），每格附 checkpoint 名稱（可直接 `python run.py chat <run_id> checkpoint-N`
 載入該格）。兩個正交篩選：①T 篩選（全部／某個 T）；②每 T 取法（最佳格／最低K／全部）。
 
 選 run 的列表沿用 model list 的來源（model_registry.scan_trained_models），另外解出該 run
@@ -37,6 +37,8 @@ def load_cells(run_id: str):
     bt = s.get("baseline_tune") or {}
     if bt:
         base.update(base_flips=bt.get("flips"), base_n=bt.get("n"))
+    if s.get("v4"):                       # prune_v4 / vector_v4：k 網格、強度、pick_target
+        base["v4"] = s["v4"]
     return sync_cells(s), base
 
 
@@ -139,6 +141,62 @@ def render_table(cells, baseline, t_scope="全部", method="最佳格") -> str:
     return "\n".join(L)
 
 
+def _scale_label(c) -> str:
+    return f"{c['scale']:g}" if c.get("scale") is not None else ""
+
+
+def v4_scales(cells) -> list[str]:
+    """v4 run 已測到的強度（字串，由大到小）；prune_v4 沒有強度 → 空清單。"""
+    return sorted({_scale_label(c) for c in cells if c.get("scale") is not None}, key=float, reverse=True)
+
+
+def render_v4_table(cells, baseline, s_scope="全部") -> str:
+    """v4 專用表：依預測值由高到低列出 k、s、掃描深度、翻轉/崩壞、值 ± 標準差。
+    ★＝最終格（與訓練端同規則 pick_best）；*＝與最終格差距在 1 個標準差內（雜訊內分不出高下）。
+    s_scope：'全部' 或某個強度。最終格與雜訊判斷一律用全部格子，不受篩選影響。"""
+    from cell_select import V4_RULES, ThresholdCriterion, near_best, pick_best, value_se
+    v4 = baseline["v4"]
+    target = v4.get("pick_target", "sub")
+    floor = float(baseline.get("flip_low") or 0)
+    tune = [c for c in cells if c.get("split", "tune") == "tune"]
+    if not tune:
+        return "（這個 v4 run 還沒有跑出格子。）"
+    best = pick_best(tune, ThresholdCriterion("flips", floor, as_rate=True), None,
+                     rule=V4_RULES[target], fallback=False)
+    near = {id(c) for c in near_best(tune, best, target)} if best else set()
+    scales = v4.get("scales") or []
+    n_grid = len(v4.get("k_grid") or []) * max(1, len(scales))
+    label = "翻轉−崩壞（/n）" if target == "sub" else "翻轉÷(崩壞+1)"
+    pool = tune if str(s_scope) in ("全部", "", "None") else [c for c in tune if _scale_label(c) == str(s_scope)]
+    if v4.get("q_table"):                 # vector_v5：檢定選點
+        nu = v4.get("n_units") or {}
+        head = (f"檢定選點：單位 {v4.get('test_unit')}（拒絕 {nu.get('refused')}、順從 {nu.get('complied')}）　"
+                f"檢定量 {v4.get('test_stat')}　|d| ≥ {v4.get('min_effect', 0)}　"
+                + ("fdr_q" if v4.get("select_by") == "fdr" else "p_max") + "→k "
+                + "、".join(f"{r['q']:g}→{r['k']}" for r in v4["q_table"]))
+    else:
+        head = (f"k 起點 {v4.get('k_start')}（兩份名單各掃 50% 的交集）　掃描側 {v4.get('sign', 'positive')}")
+    L = [head + f"　排行每題 {v4.get('rank_repeats', 1)} 次　已測 {len(tune)}/{n_grid or '?'} 格",
+         f"k 網格 {v4.get('k_grid')}" + (f"　強度 {scales}" if scales else ""),
+         f"預測值 {target}：{label}　強度篩選={s_scope}　★=最終格　*=與最終格差距在 1 個標準差內", ""]
+    for c in sorted(pool, key=lambda c: -value_se(c, target)[0]):
+        v, se = value_se(c, target)
+        depth = max(c.get("depth_bright", 0), c.get("depth_dark", 0))
+        mark = "★" if c is best else ("*" if id(c) in near else " ")
+        L.append(f" {mark} k={c['k']:<7}" + (f" s={_scale_label(c):<4}" if c.get("scale") is not None else "")
+                 + (f" p≤{c['p_max']:<7g}" if c.get("p_max") is not None
+                    else f" q={c['fdr_q']:<7g}" if c.get("fdr_q") is not None else f" 深度 {depth:>6.1%}") + f"  翻轉 {c['flips']:>3}/{c['n']:<3} 崩壞 {c['auto_collapse']:>3}"
+                 f"  值 {v:.3f} ± {se:.3f}  {ckpt_of(c)}")
+    L += ["", "─" * 70]
+    if best:
+        v, se = value_se(best, target)
+        L.append(f"最終格：k={best['k']}" + (f" s={_scale_label(best)}" if best.get("scale") is not None else "")
+                 + f"  值 {v:.3f} ± {se:.3f}  {ckpt_of(best)}　雜訊內另有 {len(near) - 1} 格")
+    else:
+        L.append(f"沒有任何格通過翻轉率下限（flip_floor={floor}）。")
+    return "\n".join(L)
+
+
 # ── GUI ──────────────────────────────────────────────────────────────────────────
 def main():
     import tkinter as tk
@@ -161,7 +219,8 @@ def main():
     run_box.pack(side="left", padx=4)
 
     trow = ttk.Frame(frm); trow.pack(fill="x", pady=(6, 2))
-    ttk.Label(trow, text="T 篩選").pack(side="left")
+    t_label = ttk.Label(trow, text="T 篩選")
+    t_label.pack(side="left")
     t_var = tk.StringVar(value="全部")
     t_box = ttk.Combobox(trow, textvariable=t_var, values=["全部"], state="readonly", width=16)
     t_box.pack(side="left", padx=4)
@@ -211,7 +270,10 @@ def main():
         if not state["cells"]:
             set_text(out, "（選一個 run。若此 run 無 sync 格，代表不是 sweep 型方法或尚未跑出格子。）")
             return
-        set_text(out, render_table(state["cells"], state["baseline"], t_var.get(), method_var.get()))
+        if state["baseline"].get("v4"):
+            set_text(out, render_v4_table(state["cells"], state["baseline"], t_var.get()))
+        else:
+            set_text(out, render_table(state["cells"], state["baseline"], t_var.get(), method_var.get()))
 
     def on_pick_run(*_):
         i = run_box.current()
@@ -225,8 +287,15 @@ def main():
         cfg_var.set(src_cfg)
         ckpt_box.configure(values=["（最佳）"] + list_checkpoints(rid))   # 實際存在的 checkpoint
         ckpt_var.set("（最佳）")
-        Ts = sorted({c["k"] + c["m"] for c in cells})
-        t_box.configure(values=["全部"] + [str(t) for t in Ts])
+        if baseline.get("v4"):            # v4 沒有 M：T 篩選改成強度篩選，每 T 取法不適用
+            t_label.configure(text="強度篩選")
+            t_box.configure(values=["全部"] + v4_scales(cells))
+            m_box.configure(state="disabled")
+        else:
+            t_label.configure(text="T 篩選")
+            Ts = sorted({c["k"] + c["m"] for c in cells})
+            t_box.configure(values=["全部"] + [str(t) for t in Ts])
+            m_box.configure(state="readonly")
         t_var.set("全部")
         refresh_view()
 

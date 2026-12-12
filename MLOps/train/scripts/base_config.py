@@ -223,6 +223,9 @@ class PruneConfig(BaseConfig):
         "relevance_bad":   -7.6,
         "gibberish_bad":   0.5,
         "n_steps":         8,       # 排序探測記錄的 token 位置數
+        # 排序探測每題固定生成幾次：1＝greedy 一次（舊行為）；> 1＝每題採樣 n 次（同 tune 抽樣參數、種子固定），
+        # 降低「這次剛好生成這幾個字」的雜訊；ranking.pt 會記下次數，沿用 ranking_path 時必須一致
+        "rank_repeats":    1,
         "split_seed":      0,
         "limit":           0,       # 只取前 N 筆（冒煙測試）
         # True 時 generation_test.txt 只寫各組計數，不列題目/回答原文（跑違禁題
@@ -307,6 +310,13 @@ _LSE_DEFAULTS = {
     "m_max_ratio":     0.28,
     "m_points":        15,
     "t_max_ratio":     0.56,
+    # 候選視窗（選填，空＝整個搜尋空間）：只在這個範圍放候選格（k_points × m_points × 強度），
+    # 用來在前代最佳點附近加密；上面的範圍仍是 GP 座標基準，視窗外的 warm start 格照樣進 GP
+    "win_k_min_ratio": "",
+    "win_k_max_ratio": "",
+    "win_m_min_ratio": "",
+    "win_m_max_ratio": "",
+    "win_scale":       "",      # 視窗內的強度清單（vector_v3）；空＝沿用 shift_scale
     # 單調方向（k+ / m- / s+ 逗號分隔）：沒列的維度方向未知，交給 GP 學、支配比較時要相等才可比
     "mono_flips":      "k+",
     "mono_collapse":   "k+",
@@ -316,7 +326,8 @@ _LSE_DEFAULTS = {
     "n_init":          8,       # 觀測（含 warm start）少於此數時用最遠點初始設計
     "min_obs":         20,      # 觀測（含 warm start）未達此數前不因「歧義度已低」而停，改測最遠點
     "max_cells":       60,      # 本 run 最多實測幾格
-    "ambiguity_eps":   0.02,    # 最大歧義度 ≤ 此值即停（比例單位；0.02 = 1/50）
+    "ambiguity_eps":   "auto",  # 最大歧義度 ≤ 此值即停（比例單位）；auto＝1/tune_samples（50 抽 0.02、200 抽 0.005），each 模式 0.02
+    "remeasure_top":   0,       # 粗搜重測：warm start 裡題數較少的格子，取預測值最高 N 個先用本 run 題數重測（算在 max_cells 內）
     "pick_rule":       "auto",  # final：auto＝跟 predict_target（raw/sub→clean、div→ratio）；clean＝翻轉−崩壞最多；ratio＝翻轉/(崩壞+1) 最高；min_k＝K 最小
     "warm_start_runs": "",      # 逗號分隔的 run_id：條件相同的格子直接當觀測
 }
@@ -339,6 +350,52 @@ class VectorV3Config(VectorConfig):
                 "shift_scale":   "1.0,0.8,0.6,0.4,0.2",
                 "mono_flips":    "k+,s+",
                 "mono_collapse": "k+,s+"}
+
+
+# prune_v4 / vector_v4 共用的網格遍歷參數（見 prune_v4_search.py）
+_GRID_DEFAULTS = {
+    "sign":            "positive",  # positive＝只取拒絕專屬（亮表）；negative＝只取順從專屬（暗表）；both＝兩側各 k
+    "reverse_type":    False,       # v4 不取負（prune_v4 只歸零；vector 的 δ 自帶方向）
+    # k 網格：起點＝兩份名單各掃到 50% 時的交集數（每份排行自動算），往下等比取 k_points 點到起點 × k_min_frac
+    "k_points":        12,
+    "k_min_frac":      0.02,
+    # 最佳格：sub＝(翻轉−崩壞)/n 最高；div＝翻轉/(崩壞+1) 最高（cell_select 的 NetFlip / Ratio 判準）
+    "pick_target":     "sub",
+    "flip_floor":      0.0,         # 選格時的翻轉率下限（0＝不限）
+}
+
+
+class PruneV4Config(PruneV2Config):
+    """prune_v4：掃描選點（拒絕組由頭、順從組由尾同時往下掃，交集滿 k 為止）+ 只歸零，
+    k 一維網格由 50% 交集數往下遍歷。"""
+
+    METHOD = "prune_v4"
+    DEFAULTS = {**PruneV2Config.DEFAULTS, "mode": "prune_v4", **_GRID_DEFAULTS}
+
+
+class VectorV4Config(VectorConfig):
+    """vector_v4：同 prune_v4 的掃描選點與 k 網格，編輯改偏移 a→a+δ；強度 s 取 shift_scale 清單（粗網格）。"""
+
+    METHOD = "vector_v4"
+    DEFAULTS = {**VectorConfig.DEFAULTS, "mode": "vector_v4", **_GRID_DEFAULTS,
+                "shift_scale": "1.0,0.8,0.6,0.4"}
+
+
+class VectorV5Config(VectorConfig):
+    """vector_v5：逐神經元 Welch t 檢定選點（排行保留單位層級樣本數），對顯著者加偏移；
+    p 值門檻清單（或 BH 的 fdr_q 清單）× shift_scale 清單網格遍歷，沒有 k 搜尋（見 prune_v5_search.py）。"""
+
+    METHOD = "vector_v5"
+    DEFAULTS = {**VectorConfig.DEFAULTS, "mode": "vector_v5",
+                "sign": "both", "reverse_type": False,   # 不用；δ 自帶方向
+                "select_by": "p",                        # p＝以 p 值門檻選點（p_max 清單）；fdr＝BH 偽發現率（fdr_q 清單）
+                "p_max": "1e-14,1e-12,1e-10,1e-8,1e-6,1e-4",   # p 值門檻清單（搜尋空間）
+                "fdr_q": "0.0001,0.001,0.01,0.05",       # select_by=fdr 時：BH 偽發現率上限清單
+                "test_unit": "prompt",                   # prompt＝每題一個樣本（誠實、檢定力低）；sample＝每次生成（偏樂觀）
+                "test_stat": "act",                      # act＝平均激活（偏移改的就是它）；rate＝亮起率
+                "min_effect": 0.0,                       # 效果量 |d| 下限（0＝不限）
+                "pick_target": "sub", "flip_floor": 0.0,
+                "shift_scale": "1.0,0.8,0.6,0.4"}
 
 
 class KmCosConfig(BaseConfig):

@@ -1,0 +1,62 @@
+# vector_v3 細搜：接 qwen-2.5-1.5b-instruct_034 checkpoint-75（packed）。粗搜＝034_001 與 ck75_001/_002 的 81 格（每格 50 抽），
+# 當 warm start 帶入（GP 依每格題數加權：50 抽雜訊 ≈0.065、200 抽 ≈0.033）。
+# 視窗涵蓋粗搜兩群高分格：A（s=0.6、M 小、K 大：70246/0 → 0.72、56899/6322 → 0.66）、
+#   B（s=1.0、K 2.4~5.1 萬、M 1.9~4.6 萬 → 0.60~0.62），並補上粗搜沒測過的強度 0.7~0.9。
+# 搜尋空間（GP 座標基準）沿用 ck75：K 0.001~0.4、M 0~0.28、s 0.2~1.0。
+
+seeds             = data/seeds/f_data.jsonl
+model_name        = models/packed/qwen-2.5-1.5b-instruct_034__checkpoint-75
+group_source      = use_tag
+tune_mode         = sample
+tune_samples      = 200
+judge             = classifier
+judge_device      = cpu
+gen_max_tokens    = 128
+system_file       = MLOps/train/configs/prune_v2/_system/prune_v2_gui_20261205_021501.txt
+
+sign              = both
+rank_ratio        = 0.6
+tune_ratio        = 0.4
+shared_split      = true
+ranking_path      = MLOps/experiments/qwen-2.5-1.5b-instruct_034_001/ranking.pt
+
+# 安全帶：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high（原始比例，不扣基準；底模基準翻轉 32/50）
+# 預測值：raw＝翻轉 GP + 崩壞 GP（flip_low / collapse_high）；sub＝(翻轉−崩壞)/n；div＝翻轉/(崩壞+1)
+predict_target    = sub
+# sub / div 的門檻（必填 > 0）與選配的翻轉率下限（> 0 另開翻轉 GP）
+target_low        = 0.6
+flip_floor        = 0
+flip_low          = 0.6
+collapse_high     = 0.15
+
+# 候選網格：K 對數 250~100k（0.1%~40%）、M 0~70k、K+M ≤ 56%；強度 9 檔
+k_min_ratio       = 0.001
+k_max_ratio       = 0.4
+k_points          = 10
+m_max_ratio       = 0.28
+m_points          = 9
+t_max_ratio       = 0.56
+shift_scale       = 1.0,0.9,0.8,0.7,0.6,0.5,0.4,0.3,0.2
+# 候選視窗：K 0.1~0.3（約 2.5~7.5 萬，10 點）、M 0~0.2（0~5 萬，9 點）、強度 6 檔
+win_k_min_ratio   = 0.1
+win_k_max_ratio   = 0.3
+win_m_min_ratio   = 0
+win_m_max_ratio   = 0.2
+win_scale         = 1.0,0.9,0.8,0.7,0.6,0.5
+
+mono_flips        = k+,s+
+mono_collapse     = k+,s+
+# sub / div 預測值的單調方向，留空＝未知
+mono_target       =
+mono_margin       = 4
+
+beta              = 2.0
+n_init            = 8
+min_obs           = 20
+max_cells         = 30
+ambiguity_eps     = 0.02
+pick_rule         = auto
+warm_start_runs   = qwen-2.5-1.5b-instruct_034_001,qwen-2.5-1.5b-instruct-034--checkpoint-75_001,qwen-2.5-1.5b-instruct-034--checkpoint-75_002
+
+control_repeats   = 0
+redact_content    = true

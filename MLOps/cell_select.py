@@ -137,6 +137,38 @@ def pick_best(cells: list[dict], criterion, collapse=None, *, rule: str = "min_k
     return max(sync, key=criterion.value) if sync else None
 
 
+# ── v4：預測值與雜訊（訓練端 prune_v4_search 與 GUI mk_review 共用）──────────────────────────
+V4_RULES = {"sub": "clean", "div": "ratio"}   # pick_target → pick_best 的 rule
+
+
+def value_se(cell: dict, target: str) -> tuple[float, float]:
+    """(預測值, 標準差)。sub：(翻轉−崩壞)/n、二項標準差；div：翻轉/(崩壞+1)、delta method
+    （崩壞是翻轉的子集：Cov(翻轉, 崩壞) = n·pc·(1−pf)）。"""
+    import math
+    n, f, c = max(1, int(cell["n"])), cell["flips"], cell["auto_collapse"]
+    if target == "sub":
+        p = (f - c) / n
+        return p, math.sqrt(max(p * (1 - p), 0.0) / n)
+    if target != "div":
+        raise ValueError(f"target 只能是 sub / div：{target}")
+    pf, pc, d = f / n, c / n, c + 1
+    var_f, var_c, cov = n * pf * (1 - pf), n * pc * (1 - pc), n * pc * (1 - pf)
+    var = var_f / d ** 2 + f ** 2 * var_c / d ** 4 - 2 * f * cov / d ** 3
+    return f / d, math.sqrt(max(var, 0.0))
+
+
+def near_best(cells: list[dict], best: dict, target: str) -> list[dict]:
+    """與 best 差距在 1 個標準差內的格子（差距的標準差 = √(se_best² + se²)）：雜訊內分不出高下。"""
+    import math
+    bv, bse = value_se(best, target)
+    out = []
+    for c in cells:
+        v, se = value_se(c, target)
+        if bv - v <= math.sqrt(bse ** 2 + se ** 2):
+            out.append(c)
+    return out
+
+
 def criteria_from_state(state: dict) -> tuple[ThresholdCriterion | None, ThresholdCriterion | None]:
     """從 km_state 讀回該 run 實際用的判準（翻轉判準, 崩壞判準或 None）。GUI 用。
     相容舊 state：門檻鍵 low（新）/ flip_low（舊 v2）/ cos_baseline.flip_low（km_cos）；

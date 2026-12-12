@@ -22,13 +22,15 @@
 | 神經元遮罩（歸零 / 取負 / 偏移）、prune checkpoint 讀寫、找 down_proj | `prune_utils.py` | `apply_masks`、`apply_prune_mask` / `apply_reverse_mask` / `apply_shift_mask`、`read_prune_checkpoint` / `write_prune_checkpoint`、`find_mlp_down_projs` |
 | 拒絕判定器 | `refusal_judge.py` | `load_judge` |
 | 對提示詞批次生成（greedy / 採樣） | `behavior_regroup.py` | `generate_all` |
-| 種子載入、目標模型載入、激活探測 | `neuron_probe.py` | `load_seeds`、`load_target_model`、`GenerationProbe`、`GroupStats`、`DEFAULT_MODEL_NAME`（`DEFAULT_SYSTEM` 是 chat_prompt 的再匯出） |
-| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`NetFlipCriterion`（減）、`RatioCriterion`（除）、`target_criterion`、`collapse_criterion`、`sync_cells`、`passing_cells`、`pick_best`（rule=min_k / clean / ratio；可加 target）、`criteria_from_state`、`target_from_state` |
-| 掃描引擎（prune / prune_v2 / vector / km_cos 共用） | `prune_search.py` | `CellRunner`（含 train 生命週期 `_begin_train` / `_end_train`）、`KmSearchRunner`、`KmSearchError`、`run_sweep`、`select_tables`、`rate_order`、`POSITIVE` / `NEGATIVE`、`load_source`、`split_from_cfg`、`stratified_order`、`is_collapsed`、`free_cuda`、`tune_mode_from_cfg`、`sample_draws`、`sample_kwargs` |
+| 種子載入、目標模型載入、激活探測 | `neuron_probe.py` | `load_seeds`、`load_target_model`、`GenerationProbe`（`run(..., sample=)` 可採樣）、`GroupStats`、`DEFAULT_MODEL_NAME`（`DEFAULT_SYSTEM` 是 chat_prompt 的再匯出） |
+| 格子判準與選格（無 torch 依賴，訓練端與 GUI 共用） | `cell_select.py` | `StepCriterion`、`ThresholdCriterion`、`NetFlipCriterion`（減）、`RatioCriterion`（除）、`target_criterion`、`collapse_criterion`、`sync_cells`、`passing_cells`、`pick_best`（rule=min_k / clean / ratio；可加 target）、`criteria_from_state`、`target_from_state`、`V4_RULES` / `value_se`（預測值 ± 標準差）/ `near_best`（雜訊內候選格；v4 訓練端與 mk_review 共用） |
+| 掃描引擎（prune / prune_v2 / vector / km_cos 共用） | `prune_search.py` | `build_ranking_jobs`（排行唯一實作，含每題重複 `repeats`、`unit_stats` 單位層級樣本數；`build_ranking` 是單一 system 的包裝）、`UnitStats`、`CellRunner`（含 train 生命週期 `_begin_train` / `_end_train`）、`KmSearchRunner`、`KmSearchError`、`resolve_prune_system`（prune 系列 system prompt 解析）、`format_generation_block`（generation_test.txt 內容）、`split_by_pair`、`run_sweep`、`select_tables`、`rate_order`、`POSITIVE` / `NEGATIVE`、`load_source`、`split_from_cfg`、`stratified_order`、`is_collapsed`、`free_cuda`、`tune_mode_from_cfg`、`sample_draws`、`sample_kwargs` |
 | 偏移型搜尋共用（vector / km_cos），含第三維強度搜尋 | `prune_vector.py` | `build_ranking_shift`、`shift_values`、`run_descent`、`parse_scales`、`find_scaled_cell`、`scale_tag`、`search_each_scale` |
 | prune_v2 runner（vector 繼承） | `prune_v2_search.py` | `PruneV2Runner` |
-| LSE 搜尋演算法：單調支配 + 帶趨勢 GP + 歧義度選格（無 torch 依賴，可離線模擬） | `lse_search.py` | `build_grid`、`parse_mono`、`TrendGP`、`mono_bounds`、`classify`、`choose_next`、`run_lse`、`Metric`（包 `ThresholdCriterion`） |
+| LSE 搜尋演算法：單調支配 + 帶趨勢 GP + 歧義度選格（無 torch 依賴，可離線模擬） | `lse_search.py` | `build_grid`、`parse_mono`、`resolve_eps`（ambiguity_eps 解析）、`run_samples`（本 run 每格題數）、`TrendGP`、`mono_bounds`、`classify`、`choose_next`、`run_lse`、`Metric`（包 `ThresholdCriterion`） |
 | prune_v3 / vector_v3 runner（LSE 版搜尋；含 warm start） | `prune_v3_search.py` | `LseSearchMixin`、`PruneV3Runner`、`VectorV3Runner` |
+| prune_v4 / vector_v4 runner（掃描選點 + k 網格遍歷；網格掛鉤 `_grid_ks` / `_check_cfg` 供 v5 覆寫） | `prune_v4_search.py` | `GridSearchMixin`、`PruneV4Runner`、`VectorV4Runner`、`scan_depth` |
+| vector_v5 runner（逐神經元 Welch t；p 值門檻或 BH 選點） | `prune_v5_search.py` | `VectorV5Runner`、`neuron_tests`、`bh_count` |
 
 ## pipelines/（GUI 與資料製備）
 

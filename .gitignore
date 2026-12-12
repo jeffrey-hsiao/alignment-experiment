@@ -79,8 +79,11 @@ MLOps/train/configs/*/_system/*_gui_*
 
 # Discord 部署（run.py dc）：個人自用，整個不進版控——程式本體與 bot token 都不推
 MLOps/dc_bot.py
+MLOps/tcg_cards.py
+MLOps/dc_lookup.py
 MLOps/.dc_token
 MLOps/dc_token.txt
 
 # 各算法目前最佳模型紀錄（本機筆記，不進版控）
 MLOps/best_models.md
+CLAUDE.local.md

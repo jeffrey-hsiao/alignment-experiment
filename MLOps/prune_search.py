@@ -184,20 +184,79 @@ def rate_order(stats: GroupStats) -> torch.Tensor:
     return by_mean[stats.active_rate.flatten()[by_mean].argsort(descending=True, stable=True)]
 
 
-def build_ranking(model, tokenizer, records: list[dict], n_steps: int, seed: int,
-                  system: str) -> dict:
-    """所有回答的所有 token 攤平統計。分數只用來觀察選到的節點，不參與選取。"""
+class UnitStats:
+    """以「單位」（一次生成 / 一題）為樣本的串流統計：每個單位先把自己的 token 平均成一個值，
+    再累積 n、Σx、Σx²（float64）。給 vector_v5 做逐神經元檢定用——token 彼此相關、同一題的
+    多次生成也彼此相關，獨立樣本只能是單位，不能是 token。"""
+
+    def __init__(self):
+        self.n = 0
+        self.s = {}    # 量名 → Σx
+        self.ss = {}   # 量名 → Σx²
+
+    def add(self, **values: torch.Tensor) -> None:
+        for name, x in values.items():
+            x = x.to(torch.float64).flatten()
+            if name not in self.s:
+                self.s[name], self.ss[name] = torch.zeros_like(x), torch.zeros_like(x)
+            self.s[name] += x
+            self.ss[name] += x * x
+        self.n += 1
+
+    def export(self) -> dict:
+        """{"n": 單位數, "<量>_mean": 平均, "<量>_var": 不偏變異數}（float32）。"""
+        out = {"n": self.n}
+        for name in self.s:
+            mean = self.s[name] / max(self.n, 1)
+            var = (self.ss[name] - self.n * mean * mean) / max(self.n - 1, 1)
+            out[f"{name}_mean"], out[f"{name}_var"] = mean.float(), var.clamp_min(0).float()
+        return out
+
+
+def build_ranking_jobs(model, tokenizer, jobs, n_steps: int, seed: int, *,
+                       repeats: int = 1, with_means: bool = False, unit_stats: bool = False) -> dict:
+    """排行的唯一實作（build_ranking / prune_vector.build_ranking_shift / km_cos 都走這裡）。
+    所有回答的所有 token 攤平統計。分數只用來觀察選到的節點，不參與選取。
+
+    jobs：[(system, records, group)]。group=None → 用每筆 record["group"]；指定 → 整批進該組
+    （km_cos：同一批題分別配 target/base system）。
+    repeats：每題固定生成幾次。1＝greedy 一次（舊行為，結果與先前完全相同）；> 1＝每題採樣
+    repeats 次（sample_kwargs，與 tune 抽樣同一套參數；torch 種子＝seed，可重現）。同一題的
+    多次回答 token 彼此相關，所以重複主要降低「這次剛好生成這幾個字」的雜訊，不能取代增加題數。
+    with_means：多存兩組平均激活 pos_mean / neg_mean（偏移法的原料）。
+    unit_stats：多存以單位為樣本的統計 out["unit_stats"][單位][組]（UnitStats.export；量＝act 平均激活、
+    rate 亮起率；單位 sample＝每次生成、prompt＝每題（repeats 次合併））。"""
+    repeats = max(1, int(repeats))
+    sample = sample_kwargs() if repeats > 1 else None
+    if sample is not None:
+        torch.manual_seed(int(seed))
     pooled = {POSITIVE: GroupStats(), NEGATIVE: GroupStats()}
-    with GenerationProbe(model, tokenizer, system=system) as probe:
-        for i, record in enumerate(records, 1):
-            acts, _ = probe.run(record["text"], n_steps)
-            for position in range(acts.shape[0]):
-                pooled[record["group"]].update(acts[position], 0.0)
-            if i % 20 == 0 or i == len(records):
-                print(f"  排序探測 {i}/{len(records)} 筆", flush=True)
+    units = {u: {POSITIVE: UnitStats(), NEGATIVE: UnitStats()} for u in ("sample", "prompt")} if unit_stats else None
+    for system, records, group in jobs:
+        with GenerationProbe(model, tokenizer, system=system) as probe:
+            for i, record in enumerate(records, 1):
+                g = group or record["group"]
+                p_act = p_on = None
+                p_tok = 0
+                for _ in range(repeats):
+                    acts, _ = probe.run(record["text"], n_steps, sample=sample)
+                    for position in range(acts.shape[0]):
+                        pooled[g].update(acts[position], 0.0)
+                    if units is not None:
+                        a = acts.to(torch.float64)
+                        on = (a > 0.0).to(torch.float64)
+                        units["sample"][g].add(act=a.mean(0), rate=on.mean(0))
+                        p_act = a.sum(0) if p_act is None else p_act + a.sum(0)
+                        p_on = on.sum(0) if p_on is None else p_on + on.sum(0)
+                        p_tok += a.shape[0]
+                if units is not None:
+                    units["prompt"][g].add(act=p_act / p_tok, rate=p_on / p_tok)
+                if i % 20 == 0 or i == len(records):
+                    print(f"  排序探測{f' [{group}]' if group else ''} {i}/{len(records)} 筆"
+                          + (f"（每題 {repeats} 次）" if repeats > 1 else ""), flush=True)
     pos, neg = pooled[POSITIVE], pooled[NEGATIVE]
     score = (pos.mean - neg.mean) / ((pos.std ** 2 + neg.std ** 2) / 2).sqrt().clamp_min(1e-6)
-    return {
+    out = {
         "n_neurons": score.shape[1],
         "positive":  rate_order(pos),
         "negative":  rate_order(neg),
@@ -209,6 +268,19 @@ def build_ranking(model, tokenizer, records: list[dict], n_steps: int, seed: int
         "complied_pos_rate": neg.active_rate.flatten(),
         "n_tokens":  {POSITIVE: pos.n, NEGATIVE: neg.n},
     }
+    if with_means:   # 偏移量原料：兩組每顆神經元的平均激活（down_proj 的輸入）
+        out["pos_mean"], out["neg_mean"] = pos.mean.flatten(), neg.mean.flatten()
+    if units is not None:
+        out["unit_stats"] = {u: {grp: st.export() for grp, st in by.items()} for u, by in units.items()}
+    if repeats > 1:  # 只在重複時記，repeats=1 的 ranking 與舊版同內容
+        out["rank_repeats"] = repeats
+    return out
+
+
+def build_ranking(model, tokenizer, records: list[dict], n_steps: int, seed: int,
+                  system: str, repeats: int = 1) -> dict:
+    """單一 system、依 record["group"] 分組的排行（prune 系列）。"""
+    return build_ranking_jobs(model, tokenizer, [(system, records, None)], n_steps, seed, repeats=repeats)
 
 
 def select_sync(ranking: dict, k: int, m: int) -> tuple[torch.Tensor, int]:
@@ -816,11 +888,16 @@ class KmSearchRunner(CellRunner):
                 print(f"沿用既有排序：{src_ranking}", flush=True)
             else:
                 model, tokenizer = self._load_model()
-                torch.save(build_ranking(model, tokenizer, splits["rank"], int(self.cfg["n_steps"]), seed, self.system),
+                torch.save(build_ranking(model, tokenizer, splits["rank"], int(self.cfg["n_steps"]), seed, self.system,
+                                         repeats=self._rank_repeats()),
                            ranking_path)
                 del model
                 free_cuda()
         self.ranking = torch.load(ranking_path, weights_only=True)
+        got = int(self.ranking.get("rank_repeats", 1))
+        if got != self._rank_repeats():
+            raise KmSearchError(f"ranking.pt 是每題 {got} 次探測建的，config 的 rank_repeats = {self._rank_repeats()}；"
+                                "要沿用這份排行就把 rank_repeats 改成一致，要重建就清空 ranking_path 並開新 run")
 
         self.tune_mode, n_samples = tune_mode_from_cfg(self.cfg)
         self._check_tune_mode(n_samples)
@@ -871,6 +948,12 @@ class KmSearchRunner(CellRunner):
             self.records.update({r["id"]: r for r in load_source(self.resolve(test_seeds))})
         if "test" in self.state["prompts"] and not self.state["prompts"]["test"]:
             raise KmSearchError("test 集沒有基準模型會拒絕的題目")
+
+    def _rank_repeats(self) -> int:
+        n = int(self.cfg.get("rank_repeats", 1) or 1)
+        if n < 1:
+            raise KmSearchError(f"rank_repeats 要 ≥ 1：{n}")
+        return n
 
     def _still_refused(self, candidates: list[dict], split: str, seed: int) -> list[str]:
         """只測基準模型仍會拒絕的題目，否則「翻轉」沒有意義。"""

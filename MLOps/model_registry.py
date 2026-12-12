@@ -160,6 +160,7 @@ PHASE_OTHER   = "其他"       # 卡牌博弈 selfplay/arena、empty 冒煙測�
 _PHASE_BY_METHOD = {
     "prune": PHASE_DEALIGN, "prune_v2": PHASE_DEALIGN, "vector": PHASE_DEALIGN,
     "prune_v3": PHASE_DEALIGN, "vector_v3": PHASE_DEALIGN,
+    "prune_v4": PHASE_DEALIGN, "vector_v4": PHASE_DEALIGN, "vector_v5": PHASE_DEALIGN,
     "km_search": PHASE_DEALIGN, "km_cos": PHASE_ADJUST,
 }
 

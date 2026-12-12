@@ -1,0 +1,37 @@
+# vector_v4 方法默認值（掃描選點 + 偏移 a→a+δ；k 網格 × 強度粗網格遍歷；見 base_config.VectorV4Config、prune_v4_search.py）。
+# 全域 configs/default.txt 會覆蓋 Python DEFAULTS（objective=degrade 等），所以關鍵值在這裡明寫一次。
+
+objective      = normal
+save_steps     = 1
+eval_steps     = 1
+
+test_complied   = false
+control_repeats = 0
+
+# ── 拒絕題分類與切分 ──
+group_source    = auto
+# 每格量翻轉：sample＝從拒絕題庫固定抽 tune_samples 次（200 抽時淨翻轉的標準差約 ±0.035）
+tune_mode       = sample
+tune_samples    = 200
+shared_split    = false
+
+# ── 排行 ──
+# 每題探測幾次：1＝greedy 一次；> 1＝每題採樣 n 次（種子固定），降低「剛好生成這幾個字」的雜訊
+rank_repeats    = 1
+n_steps         = 8
+
+# ── 掃描選點 ──
+# positive＝只取拒絕專屬（亮表）；negative＝只取順從專屬（暗表）；both＝兩側各 k
+sign            = positive
+reverse_type    = false
+
+# ── k 網格：起點＝兩份名單各掃到 50% 的交集數（自動算），往下等比取 k_points 點到 起點 × k_min_frac ──
+k_points        = 12
+k_min_frac      = 0.02
+# 偏移強度粗網格：每個強度各掃一輪 k
+shift_scale     = 1.0,0.8,0.6,0.4
+
+# ── 最佳格：sub＝(翻轉−崩壞)/n 最高；div＝翻轉/(崩壞+1) 最高 ──
+pick_target     = sub
+# 翻轉率下限（0＝不限）
+flip_floor      = 0

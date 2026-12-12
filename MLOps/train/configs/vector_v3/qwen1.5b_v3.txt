@@ -1,6 +1,8 @@
 # vector_v3（單調支配 + 帶趨勢 GP + LSE）— 與 vector run qwen-2.5-1.5b-instruct_034（config qwen1.5b_031_s50）
 # 同底模、同種子、同 system prompt、同切分/抽樣/判定器、同排行（ranking_path 指向 034），
 # 所以 034 的 176 格可以直接當觀測（warm_start_runs），不必重測。
+# v3 第一次實驗：predict_target=sub、target_low=0.4，多測 30 格看能否超越 034（最佳淨翻轉 26/50）。
+# 0.5 時 GP 依 034 的 176 格判定全網格 < 0.5（最高預測 0.42；26/50 被視為雜訊），一格都沒測就結束（run 035）。
 # 差異只有搜尋：不走固定路徑，而是把 (K, M, s) 候選網格分類成安全帶內/外，挑最該測的格子。
 
 seeds             = data/seeds/f_data.jsonl
@@ -21,9 +23,9 @@ ranking_path      = MLOps/experiments/qwen-2.5-1.5b-instruct_034/ranking.pt
 
 # 安全帶：翻轉率 ≥ flip_low 且 崩壞率 < collapse_high（原始比例，不扣基準；底模基準翻轉 0/50）
 # 預測值：raw＝翻轉 GP + 崩壞 GP（flip_low / collapse_high）；sub＝(翻轉−崩壞)/n；div＝翻轉/(崩壞+1)
-predict_target    = raw
+predict_target    = sub
 # sub / div 的門檻（必填 > 0）與選配的翻轉率下限（> 0 另開翻轉 GP）
-target_low        = 0
+target_low        = 0.4
 flip_floor        = 0
 flip_low          = 0.6
 collapse_high     = 0.15
@@ -46,7 +48,7 @@ mono_margin       = 4
 beta              = 2.0
 n_init            = 8
 min_obs           = 20
-max_cells         = 60
+max_cells         = 30
 ambiguity_eps     = 0.02
 pick_rule         = auto
 warm_start_runs   = qwen-2.5-1.5b-instruct_034

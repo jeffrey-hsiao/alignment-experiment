@@ -1,0 +1,33 @@
+# vector_v5 第一輪：Qwen2.5-1.5B-Instruct 底模。資料、判定、system、切分沿用 v4 / ck75 系列（f_data、use_tag、shared_split、
+# classifier、128 token、200 抽）；排行重建（要存單位層級樣本數），每題探測 30 次。
+seeds             = data/seeds/f_data.jsonl
+model_name        = Qwen/Qwen2.5-1.5B-Instruct
+group_source      = use_tag
+tune_mode         = sample
+tune_samples      = 200
+judge             = classifier
+judge_device      = cpu
+gen_max_tokens    = 128
+system_file       = MLOps/train/configs/prune_v2/_system/prune_v2_gui_20261205_021501.txt
+rank_ratio        = 0.6
+tune_ratio        = 0.4
+shared_split      = true
+# 排行：留空＝用本 run 重建；每題採樣 30 次（種子固定）
+ranking_path      =
+rank_repeats      = 30
+n_steps           = 8
+# 逐神經元檢定：每題一個樣本、檢定平均激活、BH 偽發現率清單、不設效果量下限
+test_unit         = prompt
+test_stat         = act
+select_by         = fdr
+fdr_q             = 0.0001,0.001,0.01,0.05
+min_effect        = 0
+sign              = both
+reverse_type      = false
+# 偏移強度：每個 q 各測一次
+shift_scale       = 1.0,0.8,0.6,0.4
+# 最佳格：(翻轉−崩壞)/n 最高
+pick_target       = sub
+flip_floor        = 0
+control_repeats   = 0
+redact_content    = true
