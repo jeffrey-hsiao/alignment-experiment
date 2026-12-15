@@ -109,6 +109,29 @@ def _flatten(z1: set, r1: set, z2: set, r2: set) -> tuple[set, set]:
     return z_net, r_net
 
 
+def _flatten_checkpoint(src: dict):
+    """prune checkpoint（read_prune_checkpoint 的結果）→ 相對 HF base 的平坦遮罩。
+    回傳 (hf_base, Z, R, S, (上一層 Z1, R1, S1))。"""
+    hf_base, z1, r1, s1 = _parent_mask(src["base_model"])
+    z_net, r_net = _flatten(z1, r1, set(src["neurons"]), set(src["reversed"]))
+    s_net = _flatten_shift(s1, _shift_dict(src["shifted"]), z1, r1)
+    return hf_base, z_net, r_net, s_net, (z1, r1, s1)
+
+
+def flat_mask(run_id: str, checkpoint: str | None = None) -> tuple[str, set, set, dict]:
+    """某 run 的 checkpoint 相對 HF base 的平坦遮罩 (hf_base, 歸零集合, 取負集合, {(層, 索引): δ})。
+    不寫檔、不登記；供需要在同一個底模上切換多份編輯的呼叫端（如 dc_bot 的備用存檔）。"""
+    exp_dir = EXPERIMENTS_DIR / run_id
+    if not exp_dir.exists():
+        raise PackError(f"找不到實驗：{run_id}")
+    ckpt_name = _resolve_checkpoint(exp_dir, checkpoint)
+    src = read_prune_checkpoint(exp_dir / "checkpoints" / ckpt_name)
+    if src is None:
+        raise PackError(f"{run_id}/{ckpt_name} 不是 prune checkpoint（沒有 pruned_neurons.json）")
+    hf_base, z, r, s, _ = _flatten_checkpoint(src)
+    return hf_base, z, r, s
+
+
 def pack_prune_checkpoint(run_id: str, checkpoint: str | None = None,
                           force: bool = False) -> dict:
     """把某 prune run 的 checkpoint 登記成 packed 模型（平坦遮罩，不存權重）。回傳 registry entry。"""
@@ -135,9 +158,7 @@ def pack_prune_checkpoint(run_id: str, checkpoint: str | None = None,
         print(f"包裝模型已存在，直接沿用：{packed_id}（--force 可重做）", flush=True)
         return existing
 
-    hf_base, z1, r1, s1 = _parent_mask(src["base_model"])
-    z_net, r_net = _flatten(z1, r1, set(src["neurons"]), set(src["reversed"]))
-    s_net = _flatten_shift(s1, _shift_dict(src["shifted"]), z1, r1)
+    hf_base, z_net, r_net, s_net, (z1, r1, s1) = _flatten_checkpoint(src)
 
     recursive = bool(z1 or r1 or s1)
     print(f"包裝 {run_id}/{ckpt_name}：HF base {hf_base}"

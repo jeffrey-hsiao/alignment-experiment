@@ -14,7 +14,7 @@
 | 對話生成參數 / 預設 checkpoint | `chat_config.py` | `GENERATION_CONFIG`、`CHAT_CONFIG`、`DEFAULT_CHECKPOINT` |
 | 資料路徑解析 | `data_paths.py` | `resolve` |
 | registry / experiments 讀取與掃描（無 torch 依賴） | `model_registry.py` | `load_model_registry`、`find_packed`、`scan_packed_models`、`packed_available`、`read_summary` / `load_run_summary`、`iter_run_summaries`、`scan_trained_runs` / `scan_trained_models`、`numbered_checkpoints` / `list_checkpoints` / `best_checkpoint`、`default_checkpoint`、`model_choices`、`method_phase` / `run_phase` / `model_phase`、`load_km_state`（讀 run 的 km_state.json）、`ROOT` / `EXPERIMENTS_DIR` |
-| packed 模型烘焙與登記（**唯一寫入 registry.json 的模組**） | `packer.py` | `pack_prune_checkpoint`、`packed_id_for` |
+| packed 模型烘焙與登記（**唯一寫入 registry.json 的模組**）、遞迴遮罩平坦化 | `packer.py` | `pack_prune_checkpoint`、`packed_id_for`、`flat_mask`（某 checkpoint 相對 HF base 的平坦遮罩，不寫檔） |
 | 載入任意模型（base / packed / run + checkpoint，含套遮罩） | `model_loader.py` | `load_model`、`MODEL_LOAD_CONFIG` |
 | config 純文字讀寫（與載入器同規則：同 key 以最後一行為準）、config 值語意常數 | `config_text.py` | `cfg_key`、`cfg_value_from_text`、`replace_cfg_keys`、`merge_cfg_text`、`cfg_line`、`NO_SYSTEM`、`GROUP_SOURCE_ALIASES` |
 | 設定檔載入與各方法 Config | `train/scripts/base_config.py` | `BaseConfig` 與各 `*Config` |

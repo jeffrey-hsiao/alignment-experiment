@@ -137,6 +137,30 @@
       "shifted": 74662,
       "recursive": false,
       "created_at": "2026-12-11T01:34:01"
+    },
+    {
+      "id": "qwen-2.5-1.5b-instruct_042__checkpoint-3",
+      "name": "models/packed/qwen-2.5-1.5b-instruct_042__checkpoint-3",
+      "source_run": "qwen-2.5-1.5b-instruct_042",
+      "source_checkpoint": "checkpoint-3",
+      "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+      "zeroed": 0,
+      "reversed": 0,
+      "shifted": 17575,
+      "recursive": false,
+      "created_at": "2026-12-13T00:03:49"
+    },
+    {
+      "id": "qwen-2.5-1.5b-instruct_042__checkpoint-16",
+      "name": "models/packed/qwen-2.5-1.5b-instruct_042__checkpoint-16",
+      "source_run": "qwen-2.5-1.5b-instruct_042",
+      "source_checkpoint": "checkpoint-16",
+      "base_model": "Qwen/Qwen2.5-1.5B-Instruct",
+      "zeroed": 0,
+      "reversed": 0,
+      "shifted": 6081,
+      "recursive": false,
+      "created_at": "2026-12-13T00:59:44"
     }
   ]
 }
